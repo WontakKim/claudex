@@ -16,7 +16,7 @@ from claudex.translate.codex_to_claude import (
     CodexToClaudeStreamTranslator,
     assemble_claude_message,
 )
-from claudex.translate.thought_signature import CARRIER_PREFIX, MAX_SIGNATURE_BYTES
+from claudex.translate.thought_signature import CARRIER_PREFIX
 
 _ORIGIN_PROVIDER = "gemini-primary"
 _SIGNED_CALL_ID = "call_signed"
@@ -93,10 +93,12 @@ def _assemble_assistant_message(
     *,
     custom_provider: str = _ORIGIN_PROVIDER,
     response_model: str = "gemini-2.5-pro",
+    function_schemas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     translator = CodexToClaudeStreamTranslator(
         {"model": "claude-sonnet-4-5"},
         custom_provider=custom_provider,
+        function_schemas=function_schemas,
     )
     translated_events: list[tuple[str, dict[str, Any]]] = []
     for response_event in _response_events(signature, response_model):
@@ -164,9 +166,26 @@ def _content_blocks(payload: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def test_full_round_trip_reattaches_signature_verbatim() -> None:
-    signature = "  verbatim-signature+/=한글\n  "
-    assistant_message = _assemble_assistant_message(signature)
+@pytest.mark.parametrize(
+    "signature",
+    [
+        pytest.param("  verbatim-signature+/=한글\n  ", id="opaque"),
+        pytest.param("s" * 16_385, id="above-former-limit"),
+        pytest.param("é" * 32_768, id="multibyte-64-kib"),
+        pytest.param("s" * 1_048_576, id="one-mib"),
+    ],
+)
+@pytest.mark.parametrize("should_validate_functions", [False, True])
+def test_full_round_trip_reattaches_signature_verbatim(
+    signature: str, should_validate_functions: bool,
+) -> None:
+    function_schemas = (
+        {"signed_lookup": {"type": "object"}, "unsigned_lookup": {"type": "object"}}
+        if should_validate_functions else None
+    )
+    assistant_message = _assemble_assistant_message(
+        signature, function_schemas=function_schemas,
+    )
 
     payload = _translate_next_turn(assistant_message)
     function_calls = _function_calls(payload)
@@ -318,7 +337,6 @@ def test_round_trip_preserves_unusual_opaque_signatures() -> None:
     ]
 
     for signature in signatures:
-        assert len(signature.encode("utf-8")) <= MAX_SIGNATURE_BYTES
         assistant_message = _assemble_assistant_message(signature)
         payload = _translate_next_turn(assistant_message)
         replayed_signature = _function_calls(payload)[0]["extra_content"]["google"][

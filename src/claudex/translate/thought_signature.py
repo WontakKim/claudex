@@ -10,9 +10,6 @@ import re
 from typing import Any
 
 CARRIER_PREFIX = "claudex-google-call-signature-v1:"
-MAX_SIGNATURE_BYTES = 16384
-MAX_ENVELOPE_BYTES = 20480
-MAX_CARRIER_CHARS = 32768
 
 _BASE64URL_BODY_RE = re.compile(r"[A-Za-z0-9_-]+")
 _ENVELOPE_KEYS = frozenset({"v", "provider", "call_id", "sig"})
@@ -41,11 +38,8 @@ def encode_call_signature_carrier(
     try:
         provider.encode("utf-8")
         call_id.encode("utf-8")
-        signature_bytes = signature.encode("utf-8")
+        signature.encode("utf-8")
     except UnicodeEncodeError:
-        return None
-
-    if len(signature_bytes) > MAX_SIGNATURE_BYTES:
         return None
 
     # The provider name is the replay boundary, so renaming a custom provider
@@ -61,14 +55,8 @@ def encode_call_signature_carrier(
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
-    if len(envelope_bytes) > MAX_ENVELOPE_BYTES:
-        return None
-
     body = base64.urlsafe_b64encode(envelope_bytes).decode("ascii").rstrip("=")
-    carrier = CARRIER_PREFIX + body
-    if len(carrier) > MAX_CARRIER_CHARS:
-        return None
-    return carrier
+    return CARRIER_PREFIX + body
 
 
 def _reject_duplicate_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -82,8 +70,6 @@ def _reject_duplicate_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def decode_call_signature_carrier(text: object) -> CallSignatureCarrier | None:
     if not is_call_signature_carrier(text):
-        return None
-    if len(text) > MAX_CARRIER_CHARS:
         return None
 
     body = text[len(CARRIER_PREFIX) :]
@@ -101,7 +87,7 @@ def decode_call_signature_carrier(text: object) -> CallSignatureCarrier | None:
         return None
 
     canonical_body = base64.urlsafe_b64encode(envelope_bytes).decode("ascii").rstrip("=")
-    if canonical_body != body or len(envelope_bytes) > MAX_ENVELOPE_BYTES:
+    if canonical_body != body:
         return None
 
     try:
@@ -132,10 +118,8 @@ def decode_call_signature_carrier(text: object) -> CallSignatureCarrier | None:
     try:
         provider.encode("utf-8")
         call_id.encode("utf-8")
-        signature_bytes = signature.encode("utf-8")
+        signature.encode("utf-8")
     except UnicodeEncodeError:
-        return None
-    if len(signature_bytes) > MAX_SIGNATURE_BYTES:
         return None
 
     return CallSignatureCarrier(

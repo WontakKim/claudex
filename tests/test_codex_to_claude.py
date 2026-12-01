@@ -538,7 +538,6 @@ def test_no_carrier_without_custom_provider() -> None:
         {"google": {"thought_signature": ""}},
         {"google": {"thought_signature": 1}},
         {"google": {"thought_signature": []}},
-        {"google": {"thought_signature": "x" * 16_385}},
     ],
 )
 def test_no_carrier_when_signature_absent_or_invalid(extra_content: object) -> None:

@@ -8,9 +8,6 @@ import pytest
 
 from claudex.translate.thought_signature import (
     CARRIER_PREFIX,
-    MAX_CARRIER_CHARS,
-    MAX_ENVELOPE_BYTES,
-    MAX_SIGNATURE_BYTES,
     CallSignatureCarrier,
     decode_call_signature_carrier,
     encode_call_signature_carrier,
@@ -61,7 +58,13 @@ def test_decode_rejects_invalid_utf8_payload() -> None:
     assert decode_call_signature_carrier(_carrier_from_bytes(b"\xff")) is None
 
 
-@pytest.mark.parametrize("payload", [b"not-json", b"null", b"[]", b'"text"', b"1"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"not-json", b"null", b"[]", b'"text"', b"1",
+        pytest.param(b" " * 65_536, id="large-invalid-json"),
+    ],
+)
 def test_decode_rejects_non_json_and_non_object_payload(payload: bytes) -> None:
     assert decode_call_signature_carrier(_carrier_from_bytes(payload)) is None
 
@@ -104,27 +107,18 @@ def test_decode_rejects_empty_fields() -> None:
         assert decode_call_signature_carrier(_carrier_from_value(envelope)) is None
 
 
-def test_bounds_reject_oversized_signature_envelope_and_carrier() -> None:
-    maximum_signature = "é" * (MAX_SIGNATURE_BYTES // 2)
-    maximum_signature_carrier = encode_call_signature_carrier("p", "c", maximum_signature)
-    assert maximum_signature_carrier is not None
-    assert decode_call_signature_carrier(maximum_signature_carrier) == CallSignatureCarrier(
+@pytest.mark.parametrize("signature_length", [16_385, 65_536, 1_048_576])
+def test_large_signature_round_trip_is_verbatim(signature_length: int) -> None:
+    signature = "s" * signature_length
+
+    carrier = encode_call_signature_carrier("p", "c", signature)
+
+    assert carrier is not None
+    assert decode_call_signature_carrier(carrier) == CallSignatureCarrier(
         provider="p",
         call_id="c",
-        signature=maximum_signature,
+        signature=signature,
     )
-
-    assert encode_call_signature_carrier("p", "c", maximum_signature + "é") is None
-    assert encode_call_signature_carrier("p" * MAX_ENVELOPE_BYTES, "c", "s") is None
-    assert (
-        decode_call_signature_carrier(
-            _carrier_from_bytes(b" " * (MAX_ENVELOPE_BYTES + 1))
-        )
-        is None
-    )
-
-    oversized_body = "A" * (MAX_CARRIER_CHARS - len(CARRIER_PREFIX) + 1)
-    assert decode_call_signature_carrier(CARRIER_PREFIX + oversized_body) is None
 
 
 @pytest.mark.parametrize(
@@ -174,7 +168,6 @@ def test_decode_rejects_pathologically_nested_json_without_raising() -> None:
         + b"}"
     )
 
-    assert len(payload) <= MAX_ENVELOPE_BYTES
     assert decode_call_signature_carrier(_carrier_from_bytes(payload)) is None
 
 
