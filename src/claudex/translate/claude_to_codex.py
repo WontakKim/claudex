@@ -664,6 +664,43 @@ def _translate_document_block(block: dict[str, Any], role: str) -> dict[str, Any
     }
 
 
+def _collect_run_call_signatures(
+    messages: list[Any], start: int, custom_provider: str,
+) -> tuple[int, dict[tuple[int, int], str]]:
+    """Validate the entire run before associating signatures with original coordinates."""
+    carrier_counts: dict[str, int] = {}
+    tool_use_coordinates: dict[str, list[tuple[int, int]]] = {}
+    matching_signatures: dict[str, str] = {}
+    end = start
+    while end < len(messages):
+        message = messages[end]
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            break
+        content = message.get("content")
+        if isinstance(content, list):
+            for block_index, block in enumerate(content):
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
+                    call_id = block.get("id")
+                    if isinstance(call_id, str):
+                        tool_use_coordinates.setdefault(call_id, []).append((end, block_index))
+                elif block.get("type") == "thinking":
+                    carrier = decode_call_signature_carrier(block.get("signature"))
+                    if carrier is None:
+                        continue
+                    carrier_counts[carrier.call_id] = carrier_counts.get(carrier.call_id, 0) + 1
+                    if carrier.provider == custom_provider:
+                        matching_signatures[carrier.call_id] = carrier.signature
+        end += 1
+
+    return end, {
+        tool_use_coordinates[call_id][0]: signature
+        for call_id, signature in matching_signatures.items()
+        if carrier_counts[call_id] == 1 and len(tool_use_coordinates.get(call_id, [])) == 1
+    }
+
+
 def _translate_messages(
     claude_request: dict[str, Any],
     name_map: dict[str, str],
@@ -677,11 +714,18 @@ def _translate_messages(
     if system_message is not None:
         input_items.append(system_message)
 
-    for message_index, message in enumerate(claude_request.get("messages") or []):
+    messages = claude_request.get("messages") or []
+    run_end = 0
+    call_signatures: dict[tuple[int, int], str] = {}
+    for message_index, message in enumerate(messages):
         if not isinstance(message, dict):
             continue
         role = message.get("role", "")
         content = message.get("content")
+        if role == "assistant" and custom_provider is not None and message_index >= run_end:
+            run_end, call_signatures = _collect_run_call_signatures(
+                messages, message_index, custom_provider,
+            )
 
         if role == "system":
             # Control events remain chronological developer records; callable
@@ -719,40 +763,6 @@ def _translate_messages(
             continue
         if not isinstance(content, list):
             continue
-
-        call_signatures: dict[str, str] = {}
-        if role == "assistant" and custom_provider is not None:
-            carrier_counts: dict[str, int] = {}
-            tool_use_counts: dict[str, int] = {}
-            matching_signatures: dict[str, str] = {}
-
-            for candidate_block in content:
-                if not isinstance(candidate_block, dict):
-                    continue
-                candidate_type = candidate_block.get("type")
-                if candidate_type == "tool_use":
-                    tool_use_id = candidate_block.get("id")
-                    if isinstance(tool_use_id, str):
-                        tool_use_counts[tool_use_id] = tool_use_counts.get(tool_use_id, 0) + 1
-                    continue
-                if candidate_type != "thinking":
-                    continue
-
-                candidate_signature = candidate_block.get("signature")
-                if not is_call_signature_carrier(candidate_signature):
-                    continue
-                carrier = decode_call_signature_carrier(candidate_signature)
-                if carrier is None:
-                    continue
-                carrier_counts[carrier.call_id] = carrier_counts.get(carrier.call_id, 0) + 1
-                if carrier.provider == custom_provider:
-                    matching_signatures[carrier.call_id] = carrier.signature
-
-            call_signatures = {
-                call_id: signature
-                for call_id, signature in matching_signatures.items()
-                if carrier_counts[call_id] == 1 and tool_use_counts.get(call_id) == 1
-            }
 
         for block_index, block in enumerate(content):
             if not isinstance(block, dict):
@@ -794,9 +804,10 @@ def _translate_messages(
                     "name": name_map.get(name, shorten_tool_name(name)),
                     "arguments": json.dumps(block.get("input") or {}, ensure_ascii=False),
                 }
-                if isinstance(tool_use_id, str) and tool_use_id in call_signatures:
+                signature = call_signatures.get((message_index, block_index))
+                if signature is not None:
                     function_call["extra_content"] = {
-                        "google": {"thought_signature": call_signatures[tool_use_id]}
+                        "google": {"thought_signature": signature}
                     }
                 input_items.append(function_call)
             elif block_type == "tool_result":

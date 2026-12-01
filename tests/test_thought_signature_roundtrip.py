@@ -1,8 +1,15 @@
 """Integration tests for thought-signature replay across translation boundaries."""
 
+import asyncio
 import copy
+import json
 from typing import Any
 
+import httpx
+import pytest
+
+from claudex.config import OpenAICompatibleProvider
+from claudex.providers.openai_compatible_client import OpenAICompatibleClient
 from claudex.compaction import build_reroute_payload
 from claudex.translate.claude_to_codex import translate_claude_request_to_codex
 from claudex.translate.codex_to_claude import (
@@ -173,6 +180,58 @@ def test_full_round_trip_reattaches_signature_verbatim() -> None:
         "google": {"thought_signature": signature}
     }
     assert "extra_content" not in function_calls[1]
+
+
+@pytest.mark.parametrize("carrier_first", [True, False])
+@pytest.mark.parametrize("precompiled", [True, False])
+def test_split_response_carrier_survives_production_http_serialization(
+    carrier_first: bool, precompiled: bool,
+) -> None:
+    from claudex.translate.tool_protocol import compile_tool_state
+
+    signature = "  verbatim-signature+/=한글\n  "
+    assistant = _assemble_assistant_message(signature)
+    carriers = [block for block in assistant["content"] if block["type"] == "thinking"]
+    calls = [block for block in assistant["content"] if block["type"] == "tool_use"]
+    assert len(carriers) == 1
+    assert len(calls) == 2
+    contents = [carriers, calls] if carrier_first else [calls, carriers]
+    request = _next_turn_request(assistant)
+    request["messages"][:1] = [{"role": "assistant", "content": content} for content in contents]
+    original = copy.deepcopy(request)
+    state = compile_tool_state(request) if precompiled else None
+    payload = translate_claude_request_to_codex(
+        request, "gemini-2.5-pro", custom_provider=_ORIGIN_PROVIDER, tool_state=state,
+    )
+    captured: list[dict[str, Any]] = []
+
+    async def handler(upstream_request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(upstream_request.content))
+        return httpx.Response(
+            200, content=b'data: {"type":"response.completed","response":{"output":[]}}\n\ndata: [DONE]\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            client = OpenAICompatibleClient(
+                _ORIGIN_PROVIDER,
+                OpenAICompatibleProvider(wire_api="responses", base_url="https://upstream.invalid/v1", api_key=""),
+                http_client,
+            )
+            events = [event async for event in client.stream_responses(payload, "signature-replay")]
+            assert events[0]["type"] == "response.completed"
+
+    asyncio.run(scenario())
+    assert len(captured) == 1
+    signed, unsigned = _function_calls(captured[0])
+    assert signed["call_id"] == _SIGNED_CALL_ID
+    assert signed["name"] == "signed_lookup"
+    assert json.loads(signed["arguments"]) == {"query": "signed"}
+    assert signed["extra_content"] == {"google": {"thought_signature": signature}}
+    assert unsigned["call_id"] == _UNSIGNED_CALL_ID
+    assert "extra_content" not in unsigned
+    assert request == original
 
 
 def test_round_trip_survives_same_provider_model_switch() -> None:

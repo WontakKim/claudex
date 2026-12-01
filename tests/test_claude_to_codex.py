@@ -457,25 +457,236 @@ def test_conflicting_carriers_invalidate_call() -> None:
     assert "extra_content" not in _find_items(payload, "function_call")[0]
 
 
-def test_carrier_in_other_message_does_not_attach() -> None:
+@pytest.mark.parametrize("carrier_first", [True, False])
+def test_carrier_in_adjacent_assistant_message_attaches(carrier_first: bool) -> None:
+    messages = [
+        {"role": "assistant", "content": [_carrier_block("gemini", "toolu_01", "signature")]},
+        {"role": "assistant", "content": [_tool_use_block("toolu_01")]},
+    ]
+    if not carrier_first:
+        messages.reverse()
     payload = translate_claude_request_to_codex(
-        {
-            "messages": [
-                {
-                    "role": "assistant",
-                    "content": [_carrier_block("gemini", "toolu_01", "signature")],
-                },
-                {
-                    "role": "assistant",
-                    "content": [_tool_use_block("toolu_01")],
-                },
-            ]
-        },
+        {"messages": messages},
         codex_model="gpt-5.5",
         custom_provider="gemini",
     )
 
+    assert _find_items(payload, "function_call")[0]["extra_content"] == {
+        "google": {"thought_signature": "signature"}
+    }
+
+
+@pytest.mark.parametrize("carrier_first", [True, False])
+@pytest.mark.parametrize("custom_provider", ["gemini", None])
+def test_signature_run_preserves_order_and_unsigned_siblings(
+    carrier_first: bool, custom_provider: str | None,
+) -> None:
+    carriers = {"role": "assistant", "content": [
+        _carrier_block("gemini", "first", "first-signature"),
+        _carrier_block("gemini", "second", "second-signature"),
+    ]}
+    calls = {"role": "assistant", "content": [
+        {"type": "text", "text": "before"},
+        _tool_use_block("first"), _tool_use_block("unsigned"),
+        {"type": "text", "text": "between"}, _tool_use_block("second"),
+    ]}
+    endpoints = [carriers, calls] if carrier_first else [calls, carriers]
+    request = {"messages": [endpoints[0],
+        {"role": "assistant", "content": []},
+        {"role": "assistant", "content": "interlude"},
+        {"role": "assistant", "content": [{"type": "text", "text": "still assistant"}]},
+        endpoints[1],
+    ]}
+    original = deepcopy(request)
+    payload = translate_claude_request_to_codex(
+        request, "gpt-5.5", custom_provider=custom_provider,
+    )
+    assert request == original
+    function_calls = _find_items(payload, "function_call")
+    assert [call["call_id"] for call in function_calls] == ["first", "unsigned", "second"]
+    assert [call.get("extra_content") for call in function_calls] == (
+        [{"google": {"thought_signature": "first-signature"}}, None,
+         {"google": {"thought_signature": "second-signature"}}]
+        if custom_provider else [None, None, None]
+    )
+    visible_items = [
+        item["call_id"] if item["type"] == "function_call" else item["content"][0]["text"]
+        for item in payload["input"]
+    ]
+    call_order = ["before", "first", "unsigned", "between", "second"]
+    interlude = ["interlude", "still assistant"]
+    assert visible_items == (interlude + call_order if carrier_first else call_order + interlude)
+
+
+@pytest.mark.parametrize("boundary", [
+    {"role": "user", "content": "boundary"},
+    {"role": "system", "content": "boundary"},
+    {"role": "tool", "content": "boundary"},
+    {"content": []}, None, "invalid",
+])
+@pytest.mark.parametrize("carrier_first", [True, False])
+def test_signature_run_stops_at_non_assistant_message(boundary: object, carrier_first: bool) -> None:
+    endpoints = [
+        {"role": "assistant", "content": [_carrier_block("gemini", "call", "signature")]},
+        {"role": "assistant", "content": [_tool_use_block("call")]},
+    ]
+    if not carrier_first:
+        endpoints.reverse()
+    from claudex.translate.tool_protocol import compile_tool_state
+
+    request = {"messages": [endpoints[0], boundary, endpoints[1]]}
+    if not isinstance(boundary, dict) or boundary.get("role") not in {"user", "system"}:
+        with pytest.raises(TranslationError, match=r"messages\[1\]"):
+            translate_claude_request_to_codex(request, "gpt-5.5", custom_provider="gemini")
+    else:
+        payload = translate_claude_request_to_codex(request, "gpt-5.5", custom_provider="gemini")
+        assert "extra_content" not in _find_items(payload, "function_call")[0]
+
+    # Precompiled state bypasses message validation; translation must still respect boundaries.
+    state = compile_tool_state({"messages": endpoints})
+    payload = translate_claude_request_to_codex(
+        request, "gpt-5.5", custom_provider="gemini", tool_state=state,
+    )
     assert "extra_content" not in _find_items(payload, "function_call")[0]
+
+
+@pytest.mark.parametrize(("late_block", "has_signature"), [
+    (_carrier_block("gemini", "call", "signature"), False),
+    (_carrier_block("gemini", "call", "conflict"), False),
+    (_carrier_block("foreign", "call", "foreign-signature"), False),
+    (_tool_use_block("call", "second_tool"), False),
+    ({"type": "thinking", "signature": CARRIER_PREFIX + "not*base64"}, True),
+    (_carrier_block("gemini", "other-call", "unmatched"), True),
+])
+def test_signature_run_validates_late_blocks(late_block: dict, has_signature: bool) -> None:
+    payload = translate_claude_request_to_codex(
+        {"messages": [
+            {"role": "assistant", "content": [
+                _carrier_block("gemini", "call", "signature"), _tool_use_block("call"),
+            ]},
+            {"role": "assistant", "content": []},
+            {"role": "assistant", "content": [late_block]},
+        ]},
+        "gpt-5.5", custom_provider="gemini",
+    )
+    calls = _find_items(payload, "function_call")
+    assert [call["call_id"] for call in calls] == ["call"] * (
+        2 if late_block["type"] == "tool_use" else 1
+    )
+    assert all(("extra_content" in call) is has_signature for call in calls)
+    if has_signature:
+        assert calls[0]["extra_content"] == {"google": {"thought_signature": "signature"}}
+
+
+@pytest.mark.parametrize("carrier_first", [True, False])
+def test_foreign_carrier_in_split_run_is_not_replayed(carrier_first: bool) -> None:
+    messages = [
+        {"role": "assistant", "content": [_carrier_block("foreign", "call", "signature")]},
+        {"role": "assistant", "content": [_tool_use_block("call")]},
+    ]
+    if not carrier_first:
+        messages.reverse()
+    payload = translate_claude_request_to_codex(
+        {"messages": messages}, "gpt-5.5", custom_provider="gemini",
+    )
+    assert "extra_content" not in _find_items(payload, "function_call")[0]
+
+
+def test_signature_runs_isolate_reused_call_ids() -> None:
+    payload = translate_claude_request_to_codex(
+        {"messages": [
+            {"role": "assistant", "content": [_tool_use_block("reused")]},
+            {"role": "assistant", "content": [_carrier_block("gemini", "reused", "first")]},
+            {"role": "user", "content": "boundary"},
+            {"role": "assistant", "content": [_tool_use_block("reused")]},
+            {"role": "system", "content": "boundary"},
+            {"role": "assistant", "content": [_carrier_block("gemini", "reused", "third")]},
+            {"role": "assistant", "content": [_tool_use_block("reused")]},
+        ]},
+        "gpt-5.5", custom_provider="gemini",
+    )
+    assert [call.get("extra_content") for call in _find_items(payload, "function_call")] == [
+        {"google": {"thought_signature": "first"}}, None,
+        {"google": {"thought_signature": "third"}},
+    ]
+
+
+@pytest.mark.parametrize("precompiled", [False, True])
+@pytest.mark.parametrize("carrier_first", [False, True])
+def test_signature_run_keeps_compiled_control_and_reference_coordinates(
+    precompiled: bool, carrier_first: bool,
+) -> None:
+    from claudex.translate.tool_protocol import compile_tool_state
+
+    call_id = "call_" + "x" * 90
+    definition = {"name": "lookup.invalid", "input_schema": {"type": "object"}}
+    carriers = {"role": "assistant", "content": [_carrier_block("gemini", call_id, "signature")]}
+    calls = {"role": "assistant", "content": [_tool_use_block(call_id, "ToolSearch")]}
+    history = [carriers, calls] if carrier_first else [calls, carriers]
+    request = {"tools": [
+        {"name": "ToolSearch", "input_schema": {"type": "object"}},
+        {**definition, "defer_loading": True},
+    ], "messages": [
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_native", "name": "web_search", "input": {"query": "native query"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_native", "content": []},
+        ]},
+        {"role": "system", "content": [{"type": "tool_addition", "tool": {
+            "type": "tool_definition", "definition": {"name": "read.file", "input_schema": {"type": "object"}},
+        }}]},
+        *history,
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": [
+            {"type": "text", "text": "result before reference"},
+            {"type": "tool_reference", "tool_name": "lookup.invalid"},
+        ]}]},
+        {"role": "assistant", "content": [_tool_use_block("next", "lookup.invalid")]},
+    ]}
+    original = deepcopy(request)
+    state = compile_tool_state(request)
+    state_snapshot = deepcopy(state)
+    assert set(state.markers) == {(2, 0)}
+    assert set(state.references) == {(5, 0, 1)}
+    payload = translate_claude_request_to_codex(
+        request, "gpt-5.5", custom_provider="gemini", tool_state=state if precompiled else None,
+    )
+    calls = _find_items(payload, "function_call")
+    assert calls[0] == {
+        "type": "function_call", "call_id": shorten_call_id(call_id), "name": "ToolSearch",
+        "arguments": "{}", "extra_content": {"google": {"thought_signature": "signature"}},
+    }
+    assert calls[1]["name"] == state.name_map["lookup.invalid"]
+    assert "extra_content" not in calls[1]
+    items = payload["input"]
+    developer = next(item for item in items if item.get("role") == "developer")
+    assert developer["content"] == [{"type": "input_text", "text": state.markers[2, 0]}]
+    output = _find_items(payload, "function_call_output")[0]
+    assert output["call_id"] == shorten_call_id(call_id)
+    assert output["output"] == [
+        {"type": "input_text", "text": "result before reference"},
+        {"type": "input_text", "text": state.references[5, 0, 1]},
+    ]
+    assert items.index(developer) < items.index(calls[0]) < items.index(output) < items.index(calls[1])
+    assert "native query" in json.dumps(items)
+    assert request == original
+    assert state == state_snapshot
+
+
+def test_signature_matching_uses_original_call_id_before_shortening() -> None:
+    call_id = "call_" + "x" * 90
+    payload = translate_claude_request_to_codex(
+        {"messages": [
+            {"role": "assistant", "content": [_tool_use_block(call_id)]},
+            {"role": "assistant", "content": [
+                _carrier_block("gemini", shorten_call_id(call_id), "wrong-id"),
+                _carrier_block("gemini", call_id, "original-id"),
+            ]},
+        ]},
+        "gpt-5.5", custom_provider="gemini",
+    )
+    call = _find_items(payload, "function_call")[0]
+    assert call["call_id"] == shorten_call_id(call_id)
+    assert call["extra_content"] == {"google": {"thought_signature": "original-id"}}
 
 
 def test_unmatched_and_ambiguous_tool_use_ids_drop_carrier() -> None:
