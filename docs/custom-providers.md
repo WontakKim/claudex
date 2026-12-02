@@ -147,70 +147,104 @@ other [Responses routes](providers.md#mcp-tool-search-and-context-usage):
 
 When a single custom `openai_compatible` provider serves models with different
 reasoning requirements, two top-level settings override reasoning transmission
-for exact `<provider>:<upstream-model-id>` targets:
+for `<provider>:<upstream-model-id>` targets using ordered exact keys and
+opt-in regular expressions:
 
 - `model_reasoning_effort_map` (`CLAUDEX_MODEL_REASONING_EFFORT_MAP`): optional;
-  defaults to `{}`. Maps exact `<provider>:<upstream-model-id>` keys to JSON
-  objects mapping effort strings to effort strings, using the same vocabulary as
-  `reasoning_effort_map` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-  or `max`).
+  defaults to `{}`. Ordered JSON object mapping exact targets or `^`-prefixed
+  regex selectors to JSON objects that remap effort strings, using the same
+  vocabulary as `reasoning_effort_map` (`none`, `minimal`, `low`, `medium`,
+  `high`, `xhigh`, or `max`).
 - `model_reasoning_summary_map` (`CLAUDEX_MODEL_REASONING_SUMMARY_MAP`):
-  optional; defaults to `{}`. Maps exact `<provider>:<upstream-model-id>` keys
-  to strict JSON booleans (`true` or `false`).
+  optional; defaults to `{}`. Ordered JSON object mapping exact targets or
+  `^`-prefixed regex selectors to strict JSON booleans (`true` or `false`).
 
 Both settings are read at startup only; restart the gateway after editing
 `settings.json` or changing the environment variables. Setting either
 environment variable replaces the corresponding `settings.json` object, and an
 empty environment string (`""`) clears it to `{}`.
 
-**Scope and validation.** Keys must name a configured
-`custom_providers.openai_compatible` provider followed by `:` and a non-empty
-upstream model ID. Unknown providers, built-in providers (`codex`, `kimi`,
-`grok`, `claude`, `anthropic`), `anthropic_compatible` custom providers, missing
-prefixes, empty model IDs, duplicate canonical targets, invalid effort names,
-non-boolean summary values (such as `null`, `0`, `1`, `"true"`, or `"false"`),
-and non-object values (including JSON `null` in `settings.json`) abort startup.
-Model IDs are open-ended and are not checked against a live `/models` catalog.
+**Selector syntax and provider scoping.** Each key is either an exact target or
+an explicit regex selector:
 
-**Matching and transport boundary.** Keys match the exact final routed upstream
-model (`<provider>:<upstream-model-id>`), not Claude-facing aliases, prefixes,
-globs, or regular expressions. Both policies run in the shared OpenAI-compatible
+- **Exact keys** (keys not starting with `^`) match the literal
+  `<provider>:<upstream-model-id>` target. Punctuation such as `.` is treated
+  literally and never interpreted as a regular expression.
+- **Regex keys** (keys starting with `^`) explicitly opt into Python regular
+  expressions, such as `^wrtn:vendor/model-[ab]$`. The pattern source and
+  escapes are preserved intact and evaluated with full-match semantics against
+  the complete final routed upstream target `<provider>:<upstream-model-id>` —
+  never against Claude-facing aliases or substrings.
+- The provider segment immediately after `^` and before the first `:` must be
+  one literal configured `custom_providers.openai_compatible` provider name;
+  provider wildcards and alternations (such as `^.*:model` or
+  `^(wrtn|other):model`) are rejected. Each regex rule is also bound to that
+  declared provider at runtime, so an alternation inside the model expression
+  cannot match a different provider.
+
+**Validation.** Unknown providers, built-in providers (`codex`, `kimi`, `grok`,
+`claude`, `anthropic`), `anthropic_compatible` custom providers, missing
+prefixes, empty model IDs or model patterns, duplicate canonical exact targets,
+invalid Python regex syntax, invalid effort names, non-boolean summary values
+(such as `null`, `0`, `1`, `"true"`, or `"false"`), and non-object values
+(including JSON `null` in `settings.json`) abort startup. Model IDs remain
+open-ended and are not checked against a live `/models` catalog.
+
+**Declaration order and key-order preservation.** Both exact and regex entries
+are scanned together in declaration order. The first matching selector chooses
+its entire value and stops the scan; later entries are never consulted or
+merged. Exact keys have no special priority over an earlier matching regex, and
+overlapping or shadowed later rules are allowed intentionally, so place
+specific exceptions before broader patterns. Declaration order is preserved
+from `settings.json` and environment JSON through validation, client snapshots,
+and settings-file persistence — do not sort keys in these objects when editing
+or formatting `settings.json` (for example, avoid `jq -S`).
+
+**Transport boundary.** Both policies run in the shared OpenAI-compatible
 Responses client immediately before transmission, so ordinary `/v1/messages`
 calls, custom compaction reroute destinations, and `/admin/test` probes all
-apply the same rule to their final upstream model.
+apply the same rules to their final upstream target. Built-in providers and
+native Messages routes are unaffected.
 
 **Effort precedence and one-pass lookup.** After Claude-to-Responses translation
-and any global `reasoning_effort` override, the gateway inspects the original
-outbound `reasoning.effort` once:
+and any global `reasoning_effort` override, the gateway selects at most one
+entry from `model_reasoning_effort_map` (the first matching selector), then
+looks up the original outbound `reasoning.effort` once:
 
-1. If the exact target has an entry in `model_reasoning_effort_map` containing
-   that original effort, its mapped value is sent.
-2. Otherwise, if the provider's `reasoning_effort_map` contains that original
-   effort, the provider's mapped value is sent.
+1. If the selected rule's map contains that original effort, its mapped value
+   is sent.
+2. Otherwise — including when the selected rule's map is `{}` or when no model
+   rule matches — if the provider's `reasoning_effort_map` contains that
+   original effort, the provider's mapped value is sent.
 3. Otherwise, the original effort is sent unchanged.
 
-Mappings are never chained: a target-map result is not re-looked up in either
-map. An empty target map (`{}`) adds no overrides and falls back to the
-provider-wide `reasoning_effort_map`.
+A missing effort in the first matching rule never falls through to a later
+matching model rule, and mappings are never chained: a selected result is not
+re-looked up in any map.
 
-**Independent summary control.** `model_reasoning_summary_map` operates
-independently of effort mapping:
+**Independent summary control.** `model_reasoning_summary_map` selects its
+first matching rule independently of effort mapping:
 
-- `false` removes only `reasoning.summary` when it is present in the outbound
-  `reasoning` object.
-- `true` or an absent target preserves existing behavior.
+- A first match of `false` is terminal and removes only `reasoning.summary`
+  when it is present in the outbound `reasoning` object (it does not fall
+  through to later rules).
+- A first match of `true` is terminal and preserves existing behavior (for
+  example, exempting a specific model placed before a broader `false` pattern).
+- No matching rule preserves existing behavior.
 - Neither value creates a missing `reasoning` or `reasoning.summary` field, and
   neither removes `include`, `input` reasoning items, or any other request
   field.
 
-For example, when a provider-wide fallback maps `xhigh` to `high`, but one
-model (`wrtn:zai/glm-5.4`) also rejects `medium` and rejects
-`reasoning.summary`:
+For example, when a provider-wide fallback maps `xhigh` to `high`, most models
+under `wrtn:vendor/model-*` reject `reasoning.summary` and remap `medium` to
+`low`, while `wrtn:vendor/model-a` supports summaries and needs only the
+provider-wide fallback:
 
 ```json
 {
   "model_map": {
-    "sonnet": "wrtn:zai/glm-5.4"
+    "sonnet": "wrtn:vendor/model-a",
+    "haiku": "wrtn:vendor/model-b"
   },
   "custom_providers": {
     "openai_compatible": {
@@ -225,20 +259,25 @@ model (`wrtn:zai/glm-5.4`) also rejects `medium` and rejects
     }
   },
   "model_reasoning_effort_map": {
-    "wrtn:zai/glm-5.4": {
+    "wrtn:vendor/model-a": {},
+    "^wrtn:vendor/model-[ab]$": {
       "medium": "low"
     }
   },
   "model_reasoning_summary_map": {
-    "wrtn:zai/glm-5.4": false
+    "wrtn:vendor/model-a": true,
+    "^wrtn:vendor/model-.*": false
   }
 }
 ```
 
-With this configuration, requests routed to `wrtn:zai/glm-5.4` map `medium` to
-`low` (from the target map), fall back to mapping `xhigh` to `high` (from the
-provider map), and omit `reasoning.summary`, while other models on `wrtn` keep
-only the provider-wide `xhigh` -> `high` fallback and default summary behavior.
+With this configuration, requests routed to `wrtn:vendor/model-a` hit the exact
+first rules (`{}` for effort, `true` for summary), so they keep `medium`, fall
+back to the provider-wide `xhigh` -> `high` mapping, and preserve
+`reasoning.summary` without consulting the later regex rules. Requests routed
+to `wrtn:vendor/model-b` match the regex rules, mapping `medium` to `low`,
+falling back to `xhigh` -> `high`, and omitting `reasoning.summary`. Placing
+the regex entries before `"wrtn:vendor/model-a"` would shadow the exact rules.
 
 ## Anthropic-compatible schema
 

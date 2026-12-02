@@ -2118,3 +2118,171 @@ def test_model_reasoning_maps_reject_malformed_or_non_object_env_json(
 
     with pytest.raises(ConfigError, match=env_name):
         GatewayConfig.from_env()
+
+
+@pytest.mark.parametrize("source", ["file", "env"])
+def test_model_reasoning_maps_load_ordered_regex_and_exact_selectors_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+    effort_map = {
+        "^custom:vendor/model-[ab]$": {"medium": "low"},
+        "custom:vendor/model.a": {"xhigh": "high"},
+        r"^custom:vendor/model\.v[0-9]+$": {},
+        "^custom:.*": {"max": "high"},
+    }
+    summary_map = {
+        "^custom:vendor/model-[ab]$": False,
+        "custom:vendor/model.a": True,
+        "^custom:.*": False,
+    }
+    settings_file = tmp_path / "settings.json"
+    if source == "env":
+        settings_file.write_text(
+            json.dumps({"custom_providers": _custom_providers_fixture()})
+        )
+        monkeypatch.setenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", json.dumps(effort_map))
+        monkeypatch.setenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", json.dumps(summary_map))
+    else:
+        settings_file.write_text(
+            json.dumps(
+                {
+                    "custom_providers": _custom_providers_fixture(),
+                    "model_reasoning_effort_map": effort_map,
+                    "model_reasoning_summary_map": summary_map,
+                }
+            )
+        )
+
+    config = GatewayConfig.load(settings_file)
+
+    assert list(config.model_reasoning_effort_map.items()) == list(effort_map.items())
+    assert list(config.model_reasoning_summary_map.items()) == list(summary_map.items())
+
+
+@pytest.mark.parametrize(
+    "setting_key,valid_value",
+    [
+        ("model_reasoning_effort_map", {"medium": "low"}),
+        ("model_reasoning_summary_map", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "^custom:[unclosed",
+        "^custom:(unclosed",
+        "^custom:vendor/*invalid(",
+    ],
+)
+def test_model_reasoning_maps_reject_invalid_regex_syntax_at_boot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting_key: str,
+    valid_value: object,
+    pattern: str,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "custom_providers": _custom_providers_fixture(),
+                setting_key: {pattern: valid_value},
+            }
+        )
+    )
+
+    with pytest.raises(ConfigError, match="regex"):
+        GatewayConfig.load(settings_file)
+
+
+@pytest.mark.parametrize(
+    "setting_key,valid_value",
+    [
+        ("model_reasoning_effort_map", {"medium": "low"}),
+        ("model_reasoning_summary_map", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "^",
+        "^custom",
+        "^custom:",
+        "^custom:   ",
+        "^:model-a",
+        "^ custom:model-a",
+        "^.*:model-a",
+        "^(custom|other):model-a",
+        "^custom?:model-a",
+        "^unknown:model-a",
+        "^codex:gpt-5.*",
+        "^anthro:model-.*",
+    ],
+)
+def test_model_reasoning_maps_reject_invalid_regex_provider_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting_key: str,
+    valid_value: object,
+    pattern: str,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "custom_providers": _custom_providers_fixture(),
+                setting_key: {pattern: valid_value},
+            }
+        )
+    )
+
+    with pytest.raises(ConfigError, match=setting_key):
+        GatewayConfig.load(settings_file)
+
+
+def test_model_reasoning_maps_preserve_declaration_order_through_settings_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+    settings_file = tmp_path / "settings.json"
+    ordered_effort = {
+        "^custom:z-family/.*": {"xhigh": "high"},
+        "custom:z-family/model-a": {"medium": "low"},
+        "^custom:a-family/.*": {},
+        "custom:a-family/model-1": {"max": "medium"},
+    }
+    ordered_summary = {
+        "^custom:z-family/.*": False,
+        "custom:z-family/model-a": True,
+        "^custom:a-family/.*": False,
+    }
+
+    update_settings_file(
+        settings_file,
+        {
+            "custom_providers": _custom_providers_fixture(),
+            "model_reasoning_effort_map": ordered_effort,
+            "model_reasoning_summary_map": ordered_summary,
+        },
+    )
+    # A subsequent unrelated settings update must also preserve rule key order.
+    update_settings_file(settings_file, {"port": 9090})
+
+    persisted = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert list(persisted["model_reasoning_effort_map"]) == list(ordered_effort)
+    assert list(persisted["model_reasoning_summary_map"]) == list(ordered_summary)
+
+    config = GatewayConfig.load(settings_file)
+    assert list(config.model_reasoning_effort_map) == list(ordered_effort)
+    assert list(config.model_reasoning_summary_map) == list(ordered_summary)

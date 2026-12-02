@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
+import re
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Generic, TypeVar
 
 import httpx
 
@@ -16,6 +18,56 @@ from claudex.providers.client_support import (
 )
 from claudex.providers.model_catalog_cache import ModelCatalogCache
 from claudex.upstream_errors import UpstreamError
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectorRule(Generic[_T]):
+    value: _T
+    exact_target: str | None = None
+    pattern: re.Pattern[str] | None = None
+
+    def matches(self, target: str) -> bool:
+        if self.pattern is not None:
+            return self.pattern.fullmatch(target) is not None
+        return target == self.exact_target
+
+
+def _compile_provider_rules(
+    provider_name: str,
+    rules: Mapping[str, _T] | None,
+    *,
+    copy_value: Callable[[_T], _T] | None = None,
+) -> tuple[_SelectorRule[_T], ...]:
+    """Snapshot and compile ordered selector rules scoped to one provider."""
+    compiled: list[_SelectorRule[_T]] = []
+    for selector, raw_value in (rules or {}).items():
+        if selector.startswith("^"):
+            # Bind regex rules to their literal provider prefix so an
+            # alternation in the model expression cannot match another provider.
+            provider, separator, _ = selector[1:].partition(":")
+            if not separator or provider != provider_name:
+                continue
+            value = copy_value(raw_value) if copy_value is not None else raw_value
+            compiled.append(_SelectorRule(value=value, pattern=re.compile(selector)))
+            continue
+        provider, separator, _ = selector.partition(":")
+        if not separator or provider != provider_name:
+            continue
+        value = copy_value(raw_value) if copy_value is not None else raw_value
+        compiled.append(_SelectorRule(value=value, exact_target=selector))
+    return tuple(compiled)
+
+
+def _select_first_match(
+    rules: tuple[_SelectorRule[_T], ...],
+    target: str,
+) -> _T | None:
+    for rule in rules:
+        if rule.matches(target):
+            return rule.value
+    return None
 
 
 class OpenAICompatibleUpstreamError(UpstreamError):
@@ -36,11 +88,15 @@ class OpenAICompatibleClient:
         self._base_url = provider.base_url
         self._api_key = provider.api_key
         self._reasoning_effort_map = dict(provider.reasoning_effort_map)
-        self._model_reasoning_effort_map = {
-            target: dict(effort_map)
-            for target, effort_map in (model_reasoning_effort_map or {}).items()
-        }
-        self._model_reasoning_summary_map = dict(model_reasoning_summary_map or {})
+        self._model_reasoning_effort_rules = _compile_provider_rules(
+            name,
+            model_reasoning_effort_map,
+            copy_value=dict,
+        )
+        self._model_reasoning_summary_rules = _compile_provider_rules(
+            name,
+            model_reasoning_summary_map,
+        )
         self._http_client = http_client
         self._context_windows: ModelCatalogCache[int] = ModelCatalogCache(
             self._fetch_context_windows,
@@ -63,7 +119,7 @@ class OpenAICompatibleClient:
             mapped_effort = effort
             if isinstance(effort, str):
                 target_effort_map = (
-                    self._model_reasoning_effort_map.get(target)
+                    _select_first_match(self._model_reasoning_effort_rules, target)
                     if target is not None
                     else None
                 )
@@ -73,7 +129,8 @@ class OpenAICompatibleClient:
                     mapped_effort = self._reasoning_effort_map[effort]
             should_remove_summary = (
                 target is not None
-                and self._model_reasoning_summary_map.get(target) is False
+                and _select_first_match(self._model_reasoning_summary_rules, target)
+                is False
                 and "summary" in reasoning
             )
             if mapped_effort != effort or should_remove_summary:

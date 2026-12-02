@@ -604,6 +604,38 @@ def _parse_openai_compatible_target(
         raise ConfigError(
             f"{variable}: model target must be a non-empty '<provider>:<model-id>' string"
         )
+    if key.startswith("^"):
+        # Keys starting with '^' opt into Python regex matching on the full
+        # target while keeping the provider segment literal and pattern source intact.
+        body = key[1:]
+        if ":" not in body:
+            raise ConfigError(
+                f"{variable}: model target pattern {key!r} has no provider prefix; "
+                "expected '^<provider>:<model-pattern>'"
+            )
+        prefix, _, model_pattern = body.partition(":")
+        if not model_pattern.strip():
+            raise ConfigError(
+                f"{variable}: model target pattern {key!r} names no model pattern "
+                "after the provider prefix"
+            )
+        if prefix not in openai_compatible_providers:
+            available = (
+                f"configured openai_compatible providers: {', '.join(openai_compatible_providers)}"
+                if openai_compatible_providers
+                else "no openai_compatible custom providers are configured"
+            )
+            raise ConfigError(
+                f"{variable}: provider {prefix!r} in model target pattern {key!r} "
+                f"is not a configured custom openai_compatible provider; {available}"
+            )
+        try:
+            re.compile(key)
+        except re.error as exc:
+            raise ConfigError(
+                f"{variable}: invalid regex pattern {key!r}: {exc}"
+            ) from exc
+        return key
     if ":" not in key:
         raise ConfigError(
             f"{variable}: model target {key!r} has no provider prefix; "

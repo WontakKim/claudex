@@ -58,8 +58,8 @@ class GatewayConfig:
     # Exact provider-prefixed model targets mapped to context-window overrides.
     context_window_map: dict[str, int] = field(default_factory=dict)
     custom_providers: dict[str, _CustomProvider] = field(default_factory=dict)
-    # Exact custom openai_compatible "<provider>:<model-id>" targets mapped to
-    # effort remapping dicts and summary transmission flags.
+    # Ordered exact targets and ^-prefixed regex selectors for custom
+    # Responses reasoning policies; the first matching selector wins.
     model_reasoning_effort_map: dict[str, dict[str, str]] = field(default_factory=dict)
     model_reasoning_summary_map: dict[str, bool] = field(default_factory=dict)
     # When set, overrides the reasoning effort derived from the Claude request.

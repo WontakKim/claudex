@@ -4059,3 +4059,167 @@ def test_target_reasoning_policies_apply_across_messages_probe_and_compaction(
 
     assert compaction_a["model"] == "vendor/model-a"
     assert compaction_a["reasoning"] == {"effort": "low"}
+
+
+def test_ordered_reasoning_patterns_apply_across_messages_probe_compaction_and_providers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from test_relay import _compaction_body
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and url.endswith("/v1/models"):
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "vendor/model-a"}, {"id": "vendor/model-b"}]},
+            )
+        if url.endswith("/v1/responses"):
+            body = json.loads(request.content)
+            captured.append((request.url.host, body))
+            model = body["model"]
+            events = [
+                {"type": "response.created", "response": {"id": "resp-1", "model": model}},
+                {"type": "response.output_text.delta", "delta": "ok"},
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-1",
+                        "model": model,
+                        "output": [],
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                },
+            ]
+            sse = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+            return httpx.Response(
+                200,
+                text=sse,
+                headers={"content-type": "text/event-stream"},
+            )
+        raise AssertionError(f"Unexpected HTTP request: {request.method} {request.url}")
+
+    async_client_type = httpx.AsyncClient
+
+    def create_http_client(**kwargs: Any) -> httpx.AsyncClient:
+        return async_client_type(transport=httpx.MockTransport(handler), **kwargs)
+
+    class SmallWindowCodexClient(FakeCodexClient):
+        async def context_window(self, model: str) -> int | None:
+            return 1
+
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_COMPACTION_MODEL", raising=False)
+    monkeypatch.delenv("CLAUDEX_CONTEXT_WINDOW_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "custom_providers": {
+                    "openai_compatible": {
+                        "custom": {
+                            "wire_api": "responses",
+                            "base_url": "https://custom.invalid/v1",
+                            "api_key": "test-secret-custom",
+                            "reasoning_effort_map": {"xhigh": "high"},
+                        },
+                        "other": {
+                            "wire_api": "responses",
+                            "base_url": "https://other.invalid/v1",
+                            "api_key": "test-secret-other",
+                            "reasoning_effort_map": {"xhigh": "high"},
+                        },
+                    }
+                },
+                "model_map": {
+                    "sonnet": "custom:vendor/model-a",
+                    "haiku": "custom:vendor/model-b",
+                    "other-alias": "other:vendor/model-b",
+                    "opus": "codex:source",
+                },
+                "compaction.model": "custom:vendor/model-a",
+                "context_window_map": {"custom:vendor/model-a": 1},
+                "reasoning_effort": "xhigh",
+                "model_reasoning_effort_map": {
+                    "^custom:vendor/model-a|other:vendor/model-b": {
+                        "xhigh": "low",
+                        "medium": "low",
+                    },
+                    "^custom:vendor/.*": {},
+                    "custom:vendor/model-b": {"xhigh": "none"},
+                },
+                "model_reasoning_summary_map": {
+                    "^custom:vendor/model-a|other:vendor/model-b": False,
+                    "^custom:vendor/.*": False,
+                    "custom:vendor/model-b": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = GatewayConfig.load(settings_file)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(server, "CodexAuthManager", AvailableCodexAuthManager)
+    monkeypatch.setattr(server, "CodexClient", SmallWindowCodexClient)
+    monkeypatch.setattr(server, "KimiAuthManager", AvailableKimiAuthManager)
+    monkeypatch.setattr(server, "KimiClient", FakeKimiClient)
+    monkeypatch.setattr(server, "GrokAuthManager", AvailableGrokAuthManager)
+    monkeypatch.setattr(server, "GrokClient", FakeGrokClient)
+    monkeypatch.setattr(
+        server, "httpx", SimpleNamespace(AsyncClient=create_http_client)
+    )
+
+    with TestClient(server.create_app(config), base_url="http://127.0.0.1:8787") as client:
+        for req_model in ("claude-sonnet-4-6", "claude-haiku-4-5", "other-alias"):
+            resp = client.post(
+                "/v1/messages",
+                json={
+                    "model": req_model,
+                    "max_tokens": 32,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+            assert resp.status_code == 200
+
+        resp_probe = client.post(
+            "/admin/test",
+            json={"target": "custom:vendor/model-a"},
+        )
+        assert resp_probe.status_code == 200
+        assert resp_probe.json()["ok"] is True
+
+        resp_compact = client.post(
+            "/v1/messages",
+            json=_compaction_body("claude-opus-4-6", max_tokens=32),
+        )
+        assert resp_compact.status_code == 200
+
+    assert len(captured) == 5
+    (host_a, body_a), (host_b, body_b), (host_other, body_other), (host_probe, body_probe), (host_compact, body_compact) = captured
+
+    assert host_a == "custom.invalid"
+    assert body_a["model"] == "vendor/model-a"
+    assert body_a["reasoning"] == {"effort": "low"}
+
+    assert host_b == "custom.invalid"
+    assert body_b["model"] == "vendor/model-b"
+    assert body_b["reasoning"] == {"effort": "high"}
+
+    assert host_other == "other.invalid"
+    assert body_other["model"] == "vendor/model-b"
+    assert body_other["reasoning"] == {"effort": "high", "summary": "auto"}
+
+    assert host_probe == "custom.invalid"
+    assert body_probe["model"] == "vendor/model-a"
+    assert body_probe["reasoning"] == {"effort": "low"}
+
+    assert host_compact == "custom.invalid"
+    assert body_compact["model"] == "vendor/model-a"
+    assert body_compact["reasoning"] == {"effort": "low"}

@@ -789,3 +789,402 @@ def test_target_reasoning_summary_policy_preserves_other_fields_and_does_not_mut
         expected_payload["reasoning"] = expected_reasoning
     assert captured == [expected_payload]
     assert payload == original_payload
+
+
+@pytest.mark.parametrize(
+    (
+        "provider_name",
+        "model",
+        "provider_map",
+        "model_map",
+        "reasoning",
+        "expected_reasoning",
+    ),
+    [
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"medium": "high"},
+            {"^custom:vendor/model-[ab]$": {"medium": "low"}},
+            {"effort": "medium", "summary": "auto"},
+            {"effort": "low", "summary": "auto"},
+            id="regex-matches-target-model-a",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-b",
+            {"medium": "high"},
+            {"^custom:vendor/model-[ab]$": {"medium": "low"}},
+            {"effort": "medium", "summary": "auto"},
+            {"effort": "low", "summary": "auto"},
+            id="regex-matches-target-model-b",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-c",
+            {"medium": "high"},
+            {"^custom:vendor/model-[ab]$": {"medium": "low"}},
+            {"effort": "medium", "summary": "auto"},
+            {"effort": "high", "summary": "auto"},
+            id="regex-no-match-falls-back-to-provider-map",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a-mini",
+            {"medium": "high"},
+            {"^custom:vendor/model-a": {"medium": "low"}},
+            {"effort": "medium"},
+            {"effort": "high"},
+            id="regex-uses-full-match-not-substring",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/modelXa",
+            {"medium": "high"},
+            {"custom:vendor/model.a": {"medium": "low"}},
+            {"effort": "medium"},
+            {"effort": "high"},
+            id="exact-key-treats-dot-literally-no-match",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model.a",
+            {"medium": "high"},
+            {"custom:vendor/model.a": {"medium": "low"}},
+            {"effort": "medium"},
+            {"effort": "low"},
+            id="exact-key-treats-dot-literally-match",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"medium": "high"},
+            {
+                "^custom:vendor/.*": {"medium": "low"},
+                "custom:vendor/model-a": {"medium": "none"},
+            },
+            {"effort": "medium"},
+            {"effort": "low"},
+            id="broad-regex-before-exact-shadows-exact",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"medium": "high"},
+            {
+                "custom:vendor/model-a": {"medium": "none"},
+                "^custom:vendor/.*": {"medium": "low"},
+            },
+            {"effort": "medium"},
+            {"effort": "none"},
+            id="exact-before-broad-regex-wins",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"medium": "high"},
+            {
+                "^custom:vendor/model-.*": {"medium": "low"},
+                "^custom:vendor/model-a$": {"medium": "none"},
+            },
+            {"effort": "medium"},
+            {"effort": "low"},
+            id="overlapping-regexes-first-wins",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"xhigh": "high"},
+            {
+                "^custom:vendor/model-a$": {"medium": "low"},
+                "^custom:vendor/.*": {"xhigh": "none"},
+            },
+            {"effort": "xhigh"},
+            {"effort": "high"},
+            id="first-match-missing-effort-falls-back-to-provider-not-later-rule",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"xhigh": "high"},
+            {
+                "^custom:vendor/.*": {"medium": "low"},
+                "custom:vendor/model-a": {"xhigh": "none"},
+            },
+            {"effort": "xhigh"},
+            {"effort": "high"},
+            id="first-regex-missing-effort-shadows-later-exact-rule",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"medium": "high"},
+            {
+                "^custom:vendor/model-a$": {},
+                "custom:vendor/model-a": {"medium": "low"},
+            },
+            {"effort": "medium"},
+            {"effort": "high"},
+            id="first-match-empty-map-falls-back-to-provider-not-later-rule",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {},
+            {
+                "^custom:vendor/model-a$": {},
+                "^custom:vendor/.*": {"medium": "low"},
+            },
+            {"effort": "medium"},
+            {"effort": "medium"},
+            id="first-match-empty-map-without-provider-map-preserves-original",
+        ),
+        pytest.param(
+            "other",
+            "vendor/model-b",
+            {"medium": "high"},
+            {
+                "^custom:vendor/model-a|other:vendor/model-b": {"medium": "low"},
+            },
+            {"effort": "medium"},
+            {"effort": "high"},
+            id="regex-alternation-cannot-leak-across-providers",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"low": "high"},
+            {
+                "^custom:vendor/model-a$": {"medium": "low"},
+                "^custom:vendor/.*": {"low": "none"},
+            },
+            {"effort": "medium"},
+            {"effort": "low"},
+            id="selected-rule-never-chains-into-later-rule-or-provider-map",
+        ),
+    ],
+)
+def test_ordered_pattern_reasoning_effort_selection(
+    provider_name: str,
+    model: str,
+    provider_map: dict[str, str],
+    model_map: dict[str, dict[str, str]],
+    reasoning: Any,
+    expected_reasoning: Any,
+) -> None:
+    captured: list[dict[str, Any]] = []
+    payload: dict[str, Any] = {
+        "model": model,
+        "reasoning": reasoning,
+        "include": ["reasoning.encrypted_content"],
+        "input": [{"role": "user", "content": "Hello"}],
+        "stream": True,
+    }
+    original_payload = json.loads(json.dumps(payload))
+    mutable_model_map = {k: dict(v) for k, v in model_map.items()}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, content=_sse([]))
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            provider = replace(_provider(), reasoning_effort_map=provider_map)
+            client = OpenAICompatibleClient(
+                provider_name,
+                provider,
+                http_client,
+                model_reasoning_effort_map=mutable_model_map,
+            )
+            for inner in mutable_model_map.values():
+                inner["medium"] = "max"
+            mutable_model_map.clear()
+            await _collect(client, payload)
+
+    asyncio.run(scenario())
+    assert captured == [{**original_payload, "reasoning": expected_reasoning}]
+    assert payload == original_payload
+
+
+@pytest.mark.parametrize(
+    (
+        "provider_name",
+        "model",
+        "summary_map",
+        "effort_map",
+        "payload_reasoning",
+        "has_reasoning_key",
+        "expected_reasoning",
+    ),
+    [
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"^custom:vendor/model-[ab]$": False},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high"},
+            id="regex-false-removes-only-summary",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-c",
+            {"^custom:vendor/model-[ab]$": False},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high", "summary": "auto"},
+            id="regex-no-match-preserves-summary",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a-mini",
+            {"^custom:vendor/model-a": False},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high", "summary": "auto"},
+            id="regex-uses-full-match-not-substring",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/modelXa",
+            {"custom:vendor/model.a": False},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high", "summary": "auto"},
+            id="exact-key-treats-dot-literally-no-match",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {
+                "^custom:vendor/.*": False,
+                "custom:vendor/model-a": True,
+            },
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high"},
+            id="false-before-true-broad-shadows-exact",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {
+                "custom:vendor/model-a": True,
+                "^custom:vendor/.*": False,
+            },
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high", "summary": "auto"},
+            id="true-before-false-exact-wins",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {
+                "^custom:vendor/model-.*": False,
+                "^custom:vendor/model-a$": True,
+            },
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high"},
+            id="overlapping-regexes-false-before-true-removes-summary",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"^custom:vendor/.*": False},
+            {"^custom:vendor/model-a$": {"medium": "low"}},
+            {"effort": "medium", "summary": "auto"},
+            True,
+            {"effort": "low"},
+            id="independent-summary-and-effort-rules",
+        ),
+        pytest.param(
+            "other",
+            "vendor/model-b",
+            {"^custom:vendor/model-a|other:vendor/model-b": False},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high", "summary": "auto"},
+            id="regex-alternation-cannot-leak-across-providers",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"^custom:vendor/.*": False},
+            {},
+            {"effort": "high"},
+            True,
+            {"effort": "high"},
+            id="false-match-without-summary-does-not-inject-fields",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"^custom:vendor/.*": False},
+            {},
+            None,
+            False,
+            None,
+            id="false-match-without-reasoning-does-not-inject-fields",
+        ),
+    ],
+)
+def test_ordered_pattern_reasoning_summary_selection(
+    provider_name: str,
+    model: str,
+    summary_map: dict[str, bool],
+    effort_map: dict[str, dict[str, str]],
+    payload_reasoning: Any,
+    has_reasoning_key: bool,
+    expected_reasoning: Any,
+) -> None:
+    captured: list[dict[str, Any]] = []
+    payload: dict[str, Any] = {
+        "model": model,
+        "include": ["reasoning.encrypted_content"],
+        "input": [
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "prior thought"}],
+                "encrypted_content": "sig-1",
+            },
+            {"role": "user", "content": "Hello"},
+        ],
+        "stream": True,
+    }
+    if has_reasoning_key:
+        payload["reasoning"] = payload_reasoning
+    original_payload = json.loads(json.dumps(payload))
+    mutable_summary_map = dict(summary_map)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, content=_sse([]))
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            client = OpenAICompatibleClient(
+                provider_name,
+                _provider(),
+                http_client,
+                model_reasoning_effort_map=effort_map,
+                model_reasoning_summary_map=mutable_summary_map,
+            )
+            mutable_summary_map.clear()
+            await _collect(client, payload)
+
+    asyncio.run(scenario())
+    expected_payload = json.loads(json.dumps(original_payload))
+    if has_reasoning_key:
+        expected_payload["reasoning"] = expected_reasoning
+    assert captured == [expected_payload]
+    assert payload == original_payload
