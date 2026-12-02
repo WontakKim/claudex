@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import aclosing
 from typing import Any
 
@@ -28,11 +28,19 @@ class OpenAICompatibleClient:
         name: str,
         provider: OpenAICompatibleProvider,
         http_client: httpx.AsyncClient,
+        *,
+        model_reasoning_effort_map: Mapping[str, Mapping[str, str]] | None = None,
+        model_reasoning_summary_map: Mapping[str, bool] | None = None,
     ) -> None:
         self._name = name
         self._base_url = provider.base_url
         self._api_key = provider.api_key
         self._reasoning_effort_map = dict(provider.reasoning_effort_map)
+        self._model_reasoning_effort_map = {
+            target: dict(effort_map)
+            for target, effort_map in (model_reasoning_effort_map or {}).items()
+        }
+        self._model_reasoning_summary_map = dict(model_reasoning_summary_map or {})
         self._http_client = http_client
         self._context_windows: ModelCatalogCache[int] = ModelCatalogCache(
             self._fetch_context_windows,
@@ -44,15 +52,40 @@ class OpenAICompatibleClient:
     ) -> AsyncIterator[dict[str, Any]]:
         """POST a Responses payload and yield each SSE data event as a dict."""
         reasoning = payload.get("reasoning")
-        effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
-        if isinstance(effort, str) and effort in self._reasoning_effort_map:
-            payload = {
-                **payload,
-                "reasoning": {
-                    **reasoning,
-                    "effort": self._reasoning_effort_map[effort],
-                },
-            }
+        if isinstance(reasoning, dict):
+            model = payload.get("model")
+            target = (
+                f"{self._name}:{model}"
+                if isinstance(model, str) and model
+                else None
+            )
+            effort = reasoning.get("effort")
+            mapped_effort = effort
+            if isinstance(effort, str):
+                target_effort_map = (
+                    self._model_reasoning_effort_map.get(target)
+                    if target is not None
+                    else None
+                )
+                if target_effort_map is not None and effort in target_effort_map:
+                    mapped_effort = target_effort_map[effort]
+                elif effort in self._reasoning_effort_map:
+                    mapped_effort = self._reasoning_effort_map[effort]
+            should_remove_summary = (
+                target is not None
+                and self._model_reasoning_summary_map.get(target) is False
+                and "summary" in reasoning
+            )
+            if mapped_effort != effort or should_remove_summary:
+                updated_reasoning = dict(reasoning)
+                if mapped_effort != effort:
+                    updated_reasoning["effort"] = mapped_effort
+                if should_remove_summary:
+                    updated_reasoning.pop("summary", None)
+                payload = {
+                    **payload,
+                    "reasoning": updated_reasoning,
+                }
         headers = self._base_headers()
         async with aclosing(
             stream_sse_events(

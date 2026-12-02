@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 from claudex import paths
 
@@ -22,6 +23,7 @@ from .schema import (
     VALID_LOG_LEVELS,
     VALID_REASONING_EFFORTS,
     ConfigError,
+    OpenAICompatibleProvider,
     RouteTarget,
     _CustomProvider,
     is_loopback_host,
@@ -32,8 +34,12 @@ from .schema import (
     parse_route_target,
     validate_context_window_map,
     validate_model_map,
+    validate_model_reasoning_effort_map,
+    validate_model_reasoning_summary_map,
 )
 from .settings_io import read_settings_file
+
+_T = TypeVar("_T")
 
 
 def _default_kimi_code_home() -> Path:
@@ -52,6 +58,10 @@ class GatewayConfig:
     # Exact provider-prefixed model targets mapped to context-window overrides.
     context_window_map: dict[str, int] = field(default_factory=dict)
     custom_providers: dict[str, _CustomProvider] = field(default_factory=dict)
+    # Exact custom openai_compatible "<provider>:<model-id>" targets mapped to
+    # effort remapping dicts and summary transmission flags.
+    model_reasoning_effort_map: dict[str, dict[str, str]] = field(default_factory=dict)
+    model_reasoning_summary_map: dict[str, bool] = field(default_factory=dict)
     # When set, overrides the reasoning effort derived from the Claude request.
     reasoning_effort_override: str | None = None
     # When set to "fast", opts supported Codex models into the Fast tier.
@@ -162,6 +172,23 @@ class GatewayConfig:
             route_providers,
         )
         context_window_map = _context_window_map_setting(settings, route_providers)
+        openai_compatible_providers = tuple(
+            name
+            for name, provider in custom_providers.items()
+            if isinstance(provider, OpenAICompatibleProvider)
+        )
+        model_reasoning_effort_map = _model_reasoning_map_setting(
+            "model_reasoning_effort_map",
+            settings,
+            openai_compatible_providers,
+            validate_model_reasoning_effort_map,
+        )
+        model_reasoning_summary_map = _model_reasoning_map_setting(
+            "model_reasoning_summary_map",
+            settings,
+            openai_compatible_providers,
+            validate_model_reasoning_summary_map,
+        )
 
         value, label = _resolve("reasoning_effort", settings)
         if value is not None and not isinstance(value, str):
@@ -282,6 +309,8 @@ class GatewayConfig:
             model_map=model_map,
             context_window_map=context_window_map,
             custom_providers=custom_providers,
+            model_reasoning_effort_map=model_reasoning_effort_map,
+            model_reasoning_summary_map=model_reasoning_summary_map,
             reasoning_effort_override=effort,
             codex_service_tier=codex_service_tier,
             gptpro_max_concurrent_asks=gptpro_max_concurrent_asks,
@@ -373,6 +402,32 @@ def _context_window_map_setting(
             f"{label} must be a JSON object mapping model targets to positive integers"
         )
     return validate_context_window_map(label, value, known_providers)
+
+
+def _model_reasoning_map_setting(
+    key: str,
+    settings: dict[str, object],
+    openai_compatible_providers: Sequence[str],
+    validator: Callable[[str, dict[object, object], Sequence[str]], dict[str, _T]],
+) -> dict[str, _T]:
+    value, label = _resolve(key, settings)
+    env_name = SETTINGS_KEYS[key]
+    if value is None:
+        if label == env_name:
+            return {}
+        raise ConfigError(f"{label} must be a JSON object, got {value!r}")
+    if label == env_name and isinstance(value, str):
+        if not value:
+            return {}
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"{label} must be a JSON object: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ConfigError(
+            f"{label} must be a JSON object, got {type(value).__name__}"
+        )
+    return validator(label, value, openai_compatible_providers)
 
 
 def _path_setting(key: str, settings: dict[str, object], default: Path) -> Path:

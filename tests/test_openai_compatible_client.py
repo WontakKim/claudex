@@ -482,3 +482,310 @@ def test_translated_effort_is_mapped_after_global_override(
     asyncio.run(scenario())
     assert captured[0]["reasoning"]["effort"] == expected_effort
     assert payload["reasoning"]["effort"] == (override or "medium")
+
+
+@pytest.mark.parametrize(
+    (
+        "provider_name",
+        "model",
+        "provider_map",
+        "model_map",
+        "reasoning",
+        "expected_reasoning",
+    ),
+    [
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"medium": "high"},
+            {"custom:vendor/model-a": {"medium": "low"}},
+            {"effort": "medium", "summary": "auto"},
+            {"effort": "low", "summary": "auto"},
+            id="exact-target-overrides-provider-map",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"xhigh": "high"},
+            {"custom:vendor/model-a": {"medium": "low"}},
+            {"effort": "xhigh", "summary": "auto"},
+            {"effort": "high", "summary": "auto"},
+            id="missing-effort-in-target-map-falls-back-to-provider-map",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"medium": "low"},
+            {"custom:vendor/model-a": {}},
+            {"effort": "medium"},
+            {"effort": "low"},
+            id="empty-target-map-adds-no-overrides",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"low": "high"},
+            {"custom:vendor/model-a": {"medium": "low"}},
+            {"effort": "medium"},
+            {"effort": "low"},
+            id="target-result-never-chains-into-provider-map",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {},
+            {"custom:vendor/model-a": {"medium": "low", "low": "high"}},
+            {"effort": "medium"},
+            {"effort": "low"},
+            id="target-result-never-chains-within-target-map",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"xhigh": "high"},
+            {"custom:vendor/model-a": {"medium": "low"}},
+            {"effort": "max"},
+            {"effort": "max"},
+            id="unmapped-effort-is-preserved",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a-mini",
+            {"medium": "high"},
+            {"custom:vendor/model-a": {"medium": "low"}},
+            {"effort": "medium"},
+            {"effort": "high"},
+            id="prefix-model-does-not-match-exact-target",
+        ),
+        pytest.param(
+            "other",
+            "vendor/model-a",
+            {"medium": "high"},
+            {"custom:vendor/model-a": {"medium": "low"}},
+            {"effort": "medium"},
+            {"effort": "high"},
+            id="other-provider-does-not-match-exact-target",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"medium": "high"},
+            {"custom:vendor/model-a": {"medium": "low"}},
+            None,
+            None,
+            id="none-reasoning-is-preserved",
+        ),
+    ],
+)
+def test_target_reasoning_effort_precedence_and_non_mutation(
+    provider_name: str,
+    model: str,
+    provider_map: dict[str, str],
+    model_map: dict[str, dict[str, str]],
+    reasoning: Any,
+    expected_reasoning: Any,
+) -> None:
+    captured: list[dict[str, Any]] = []
+    payload: dict[str, Any] = {
+        "model": model,
+        "reasoning": reasoning,
+        "input": [],
+        "stream": True,
+    }
+    original_payload = json.loads(json.dumps(payload))
+    mutable_model_map = {k: dict(v) for k, v in model_map.items()}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, content=_sse([]))
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            provider = replace(_provider(), reasoning_effort_map=provider_map)
+            client = OpenAICompatibleClient(
+                provider_name,
+                provider,
+                http_client,
+                model_reasoning_effort_map=mutable_model_map,
+            )
+            mutable_model_map.clear()
+            await _collect(client, payload)
+
+    asyncio.run(scenario())
+    assert captured == [{**original_payload, "reasoning": expected_reasoning}]
+    assert payload == original_payload
+
+
+@pytest.mark.parametrize(
+    (
+        "provider_name",
+        "model",
+        "summary_map",
+        "effort_map",
+        "payload_reasoning",
+        "has_reasoning_key",
+        "expected_reasoning",
+    ),
+    [
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"custom:vendor/model-a": False},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high"},
+            id="false-removes-only-summary",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"custom:vendor/model-a": False},
+            {"custom:vendor/model-a": {"medium": "low"}},
+            {"effort": "medium", "summary": "auto"},
+            True,
+            {"effort": "low"},
+            id="false-combines-independently-with-effort-map",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"custom:vendor/model-a": False},
+            {},
+            {"summary": "auto"},
+            True,
+            {},
+            id="false-removes-summary-when-effort-absent",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"custom:vendor/model-a": False},
+            {},
+            {"effort": "high"},
+            True,
+            {"effort": "high"},
+            id="false-is-noop-when-summary-absent",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"custom:vendor/model-a": False},
+            {},
+            None,
+            True,
+            None,
+            id="false-preserves-none-reasoning",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"custom:vendor/model-a": False},
+            {},
+            None,
+            False,
+            None,
+            id="false-does-not-create-missing-reasoning",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"custom:vendor/model-a": True},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high", "summary": "auto"},
+            id="true-preserves-summary",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {"custom:vendor/model-a": True},
+            {},
+            {"effort": "high"},
+            True,
+            {"effort": "high"},
+            id="true-does-not-inject-missing-summary",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a",
+            {},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high", "summary": "auto"},
+            id="absent-entry-preserves-summary",
+        ),
+        pytest.param(
+            "custom",
+            "vendor/model-a-mini",
+            {"custom:vendor/model-a": False},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high", "summary": "auto"},
+            id="prefix-model-preserves-summary",
+        ),
+        pytest.param(
+            "other",
+            "vendor/model-a",
+            {"custom:vendor/model-a": False},
+            {},
+            {"effort": "high", "summary": "auto"},
+            True,
+            {"effort": "high", "summary": "auto"},
+            id="other-provider-preserves-summary",
+        ),
+    ],
+)
+def test_target_reasoning_summary_policy_preserves_other_fields_and_does_not_mutate(
+    provider_name: str,
+    model: str,
+    summary_map: dict[str, bool],
+    effort_map: dict[str, dict[str, str]],
+    payload_reasoning: Any,
+    has_reasoning_key: bool,
+    expected_reasoning: Any,
+) -> None:
+    captured: list[dict[str, Any]] = []
+    payload: dict[str, Any] = {
+        "model": model,
+        "include": ["reasoning.encrypted_content"],
+        "input": [
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "prior thought"}],
+                "encrypted_content": "sig-1",
+            },
+            {"role": "user", "content": "Hello"},
+        ],
+        "stream": True,
+    }
+    if has_reasoning_key:
+        payload["reasoning"] = payload_reasoning
+    original_payload = json.loads(json.dumps(payload))
+    mutable_summary_map = dict(summary_map)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, content=_sse([]))
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            client = OpenAICompatibleClient(
+                provider_name,
+                _provider(),
+                http_client,
+                model_reasoning_effort_map=effort_map,
+                model_reasoning_summary_map=mutable_summary_map,
+            )
+            mutable_summary_map.clear()
+            await _collect(client, payload)
+
+    asyncio.run(scenario())
+    expected_payload = json.loads(json.dumps(original_payload))
+    if has_reasoning_key:
+        expected_payload["reasoning"] = expected_reasoning
+    assert captured == [expected_payload]
+    assert payload == original_payload

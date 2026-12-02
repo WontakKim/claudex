@@ -23,6 +23,7 @@ BUILTIN_ROUTE_PROVIDERS = ("codex", "kimi", "grok")
 RESERVED_PROVIDER_NAMES = ("codex", "kimi", "grok", "claude", "anthropic")
 
 VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+ALLOWED_REASONING_EFFORT_MAP_VALUES = ("none", *VALID_REASONING_EFFORTS)
 VALID_CODEX_SERVICE_TIERS = ("fast", "ultrafast")
 
 VALID_LOG_LEVELS = ("debug", "info", "warning", "error")
@@ -39,6 +40,8 @@ SETTINGS_KEYS: dict[str, str] = {
     "model_map": "CLAUDEX_MODEL_MAP",
     "context_window_map": "CLAUDEX_CONTEXT_WINDOW_MAP",
     "custom_providers": "CLAUDEX_CUSTOM_PROVIDERS",
+    "model_reasoning_effort_map": "CLAUDEX_MODEL_REASONING_EFFORT_MAP",
+    "model_reasoning_summary_map": "CLAUDEX_MODEL_REASONING_SUMMARY_MAP",
     "reasoning_effort": "CLAUDEX_REASONING_EFFORT",
     # Opt-in: which Codex service tier mapped requests use. Absence of the key
     # (or a resolved empty string) means the feature is disabled — there is no
@@ -373,25 +376,15 @@ def parse_custom_providers(value: object) -> dict[str, _CustomProvider]:
                 )
 
             if family == "openai_compatible":
-                effort_map = entry.get("reasoning_effort_map", {})
-                allowed_efforts = ("none", *VALID_REASONING_EFFORTS)
-                if not isinstance(effort_map, dict) or any(
-                    not isinstance(source, str)
-                    or source not in allowed_efforts
-                    or not isinstance(target, str)
-                    or target not in allowed_efforts
-                    for source, target in effort_map.items()
-                ):
-                    raise ConfigError(
-                        f"custom provider {name!r} reasoning_effort_map must be a "
-                        "JSON object mapping effort strings to effort strings; "
-                        f"valid keys and values: {', '.join(allowed_efforts)}"
-                    )
+                effort_map = _validate_effort_map_entries(
+                    f"custom provider {name!r} reasoning_effort_map",
+                    entry.get("reasoning_effort_map", {}),
+                )
                 providers[name] = OpenAICompatibleProvider(
                     wire_api=wire_api,
                     base_url=base_url,
                     api_key=api_key,
-                    reasoning_effort_map=dict(effort_map),
+                    reasoning_effort_map=effort_map,
                 )
             else:
                 providers[name] = AnthropicCompatibleProvider(
@@ -582,6 +575,96 @@ def validate_context_window_map(
         except ConfigError as exc:
             raise ConfigError(f"{variable}: {exc}") from exc
     return context_window_map
+
+
+def _validate_effort_map_entries(
+    label: str, effort_map: object
+) -> dict[str, str]:
+    if not isinstance(effort_map, dict) or any(
+        not isinstance(source, str)
+        or source not in ALLOWED_REASONING_EFFORT_MAP_VALUES
+        or not isinstance(target, str)
+        or target not in ALLOWED_REASONING_EFFORT_MAP_VALUES
+        for source, target in effort_map.items()
+    ):
+        raise ConfigError(
+            f"{label} must be a JSON object mapping effort strings to effort "
+            "strings; valid keys and values: "
+            f"{', '.join(ALLOWED_REASONING_EFFORT_MAP_VALUES)}"
+        )
+    return dict(effort_map)
+
+
+def _parse_openai_compatible_target(
+    variable: str,
+    key: object,
+    openai_compatible_providers: Sequence[str],
+) -> str:
+    if not isinstance(key, str) or not key.strip():
+        raise ConfigError(
+            f"{variable}: model target must be a non-empty '<provider>:<model-id>' string"
+        )
+    if ":" not in key:
+        raise ConfigError(
+            f"{variable}: model target {key!r} has no provider prefix; "
+            "expected '<provider>:<model-id>'"
+        )
+    prefix, _, model = key.partition(":")
+    prefix = prefix.strip()
+    model = model.strip()
+    if not model:
+        raise ConfigError(
+            f"{variable}: model target {key!r} names no model after the provider prefix"
+        )
+    if prefix not in openai_compatible_providers:
+        available = (
+            f"configured openai_compatible providers: {', '.join(openai_compatible_providers)}"
+            if openai_compatible_providers
+            else "no openai_compatible custom providers are configured"
+        )
+        raise ConfigError(
+            f"{variable}: provider {prefix!r} in model target {key!r} is not a "
+            f"configured custom openai_compatible provider; {available}"
+        )
+    return f"{prefix}:{model}"
+
+
+def validate_model_reasoning_effort_map(
+    variable: str,
+    parsed: dict[object, object],
+    openai_compatible_providers: Sequence[str],
+) -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {}
+    for key, effort_map in parsed.items():
+        target = _parse_openai_compatible_target(
+            variable, key, openai_compatible_providers
+        )
+        if target in result:
+            raise ConfigError(f"{variable}: duplicate model target {target!r}")
+        result[target] = _validate_effort_map_entries(
+            f"{variable} target {target!r}", effort_map
+        )
+    return result
+
+
+def validate_model_reasoning_summary_map(
+    variable: str,
+    parsed: dict[object, object],
+    openai_compatible_providers: Sequence[str],
+) -> dict[str, bool]:
+    result: dict[str, bool] = {}
+    for key, should_send_summary in parsed.items():
+        target = _parse_openai_compatible_target(
+            variable, key, openai_compatible_providers
+        )
+        if target in result:
+            raise ConfigError(f"{variable}: duplicate model target {target!r}")
+        if type(should_send_summary) is not bool:
+            raise ConfigError(
+                f"{variable}: target {target!r} must be a JSON boolean, got {should_send_summary!r}"
+            )
+        result[target] = should_send_summary
+    return result
 
 
 def is_loopback_host(host: str) -> bool:

@@ -1833,3 +1833,288 @@ def test_anthropic_custom_provider_rejects_reasoning_effort_map(
     }}}))
     with pytest.raises(ConfigError, match="unknown keys: reasoning_effort_map"):
         GatewayConfig.load(settings_file)
+
+
+def _custom_providers_fixture() -> dict[str, object]:
+    return {
+        "openai_compatible": {
+            "custom": {
+                "wire_api": "responses",
+                "base_url": "http://127.0.0.1:8000/v1",
+            },
+        },
+        "anthropic_compatible": {
+            "anthro": {
+                "base_url": "http://127.0.0.1:8001/v1",
+            },
+        },
+    }
+
+
+def test_model_reasoning_maps_default_to_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text("{}")
+
+    config = GatewayConfig.load(settings_file)
+
+    assert config.model_reasoning_effort_map == {}
+    assert config.model_reasoning_summary_map == {}
+
+
+@pytest.mark.parametrize("source", ["file", "env"])
+def test_model_reasoning_maps_load_valid_targets_and_open_ended_model_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+    effort_map = {
+        "custom:vendor/model-a": {"medium": "low", "xhigh": "high"},
+        " custom : org/future-model:v2 ": {"none": "low", "max": "none"},
+        "custom:empty-override": {},
+    }
+    summary_map = {
+        "custom:vendor/model-a": False,
+        " custom : org/future-model:v2 ": True,
+    }
+    settings_file = tmp_path / "settings.json"
+    if source == "env":
+        settings_file.write_text(
+            json.dumps({"custom_providers": _custom_providers_fixture()})
+        )
+        monkeypatch.setenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", json.dumps(effort_map))
+        monkeypatch.setenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", json.dumps(summary_map))
+    else:
+        settings_file.write_text(
+            json.dumps(
+                {
+                    "custom_providers": _custom_providers_fixture(),
+                    "model_reasoning_effort_map": effort_map,
+                    "model_reasoning_summary_map": summary_map,
+                }
+            )
+        )
+
+    config = GatewayConfig.load(settings_file)
+
+    assert config.model_reasoning_effort_map == {
+        "custom:vendor/model-a": {"medium": "low", "xhigh": "high"},
+        "custom:org/future-model:v2": {"none": "low", "max": "none"},
+        "custom:empty-override": {},
+    }
+    assert config.model_reasoning_summary_map == {
+        "custom:vendor/model-a": False,
+        "custom:org/future-model:v2": True,
+    }
+
+
+def test_model_reasoning_maps_env_overrides_and_empty_env_clears_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "custom_providers": _custom_providers_fixture(),
+                "model_reasoning_effort_map": {"custom:model-a": {"medium": "low"}},
+                "model_reasoning_summary_map": {"custom:model-a": False},
+            }
+        )
+    )
+    monkeypatch.setenv(
+        "CLAUDEX_MODEL_REASONING_EFFORT_MAP",
+        json.dumps({"custom:model-b": {"xhigh": "high"}}),
+    )
+    monkeypatch.setenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", "")
+
+    config = GatewayConfig.load(settings_file)
+
+    assert config.model_reasoning_effort_map == {"custom:model-b": {"xhigh": "high"}}
+    assert config.model_reasoning_summary_map == {}
+
+    monkeypatch.setenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", "")
+    monkeypatch.setenv(
+        "CLAUDEX_MODEL_REASONING_SUMMARY_MAP",
+        json.dumps({"custom:model-b": True}),
+    )
+
+    config = GatewayConfig.load(settings_file)
+
+    assert config.model_reasoning_effort_map == {}
+    assert config.model_reasoning_summary_map == {"custom:model-b": True}
+
+
+@pytest.mark.parametrize(
+    "setting_key,valid_value",
+    [
+        ("model_reasoning_effort_map", {"medium": "low"}),
+        ("model_reasoning_summary_map", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "target",
+    [
+        "model-a",
+        "custom:",
+        "custom:   ",
+        "unknown:model-a",
+        "codex:gpt-5.6-sol",
+        "kimi:k2.5",
+        "grok:grok-4",
+        "claude:claude-sonnet-4-6",
+        "anthropic:claude-sonnet-4-6",
+        "anthro:model-a",
+    ],
+)
+def test_model_reasoning_maps_reject_non_applicable_or_malformed_targets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting_key: str,
+    valid_value: object,
+    target: str,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "custom_providers": _custom_providers_fixture(),
+                setting_key: {target: valid_value},
+            }
+        )
+    )
+
+    with pytest.raises(ConfigError, match=setting_key):
+        GatewayConfig.load(settings_file)
+
+
+@pytest.mark.parametrize(
+    "setting_key,entry_value",
+    [
+        ("model_reasoning_effort_map", {"medium": "low"}),
+        ("model_reasoning_summary_map", False),
+    ],
+)
+def test_model_reasoning_maps_reject_duplicate_canonical_targets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting_key: str,
+    entry_value: object,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "custom_providers": _custom_providers_fixture(),
+                setting_key: {
+                    "custom:model-a": entry_value,
+                    " custom : model-a ": entry_value,
+                },
+            }
+        )
+    )
+
+    with pytest.raises(ConfigError, match="duplicate"):
+        GatewayConfig.load(settings_file)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        None,
+        [],
+        "{}",
+        "",
+        1,
+        True,
+        {"custom:model-a": None},
+        {"custom:model-a": []},
+        {"custom:model-a": "low"},
+        {"custom:model-a": 1},
+        {"custom:model-a": True},
+        {"custom:model-a": {"unknown": "low"}},
+        {"custom:model-a": {"medium": "unknown"}},
+        {"custom:model-a": {"medium": 75}},
+        {"custom:model-a": {"medium": None}},
+        {"custom:model-a": {"Medium": "low"}},
+        {"custom:model-a": {"medium": " low "}},
+    ],
+)
+def test_model_reasoning_effort_map_rejects_invalid_types_and_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_value: object,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "custom_providers": _custom_providers_fixture(),
+                "model_reasoning_effort_map": bad_value,
+            }
+        )
+    )
+
+    with pytest.raises(ConfigError, match="model_reasoning_effort_map"):
+        GatewayConfig.load(settings_file)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        None,
+        [],
+        "{}",
+        "",
+        1,
+        True,
+        {"custom:model-a": None},
+        {"custom:model-a": 0},
+        {"custom:model-a": 1},
+        {"custom:model-a": "true"},
+        {"custom:model-a": "false"},
+        {"custom:model-a": []},
+        {"custom:model-a": {}},
+    ],
+)
+def test_model_reasoning_summary_map_rejects_invalid_types_and_non_strict_booleans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_value: object,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "custom_providers": _custom_providers_fixture(),
+                "model_reasoning_summary_map": bad_value,
+            }
+        )
+    )
+
+    with pytest.raises(ConfigError, match="model_reasoning_summary_map"):
+        GatewayConfig.load(settings_file)
+
+
+@pytest.mark.parametrize(
+    "env_name",
+    ["CLAUDEX_MODEL_REASONING_EFFORT_MAP", "CLAUDEX_MODEL_REASONING_SUMMARY_MAP"],
+)
+@pytest.mark.parametrize("raw", ["{not json", "[]", '"str"', "123", "null"])
+def test_model_reasoning_maps_reject_malformed_or_non_object_env_json(
+    monkeypatch: pytest.MonkeyPatch, env_name: str, raw: str,
+) -> None:
+    monkeypatch.setenv(env_name, raw)
+
+    with pytest.raises(ConfigError, match=env_name):
+        GatewayConfig.from_env()

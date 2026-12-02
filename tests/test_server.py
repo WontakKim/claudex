@@ -3926,3 +3926,136 @@ class TestUsagePollDriver:
             assert runtime.usage_poll_coordinator.is_manual_refresh_pending(manual_id) is False
 
         assert calls == [manual_bearer, auto_bearer, manual_bearer]
+
+
+def test_target_reasoning_policies_apply_across_messages_probe_and_compaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from test_relay import _compaction_body
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and str(request.url) == "https://custom.invalid/v1/models":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "vendor/model-a"}, {"id": "vendor/model-b"}]},
+            )
+        if str(request.url) == "https://custom.invalid/v1/responses":
+            body = json.loads(request.content)
+            captured.append(body)
+            model = body["model"]
+            events = [
+                {"type": "response.created", "response": {"id": "resp-1", "model": model}},
+                {
+                    "type": "response.output_text.delta",
+                    "delta": "ok",
+                },
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-1",
+                        "model": model,
+                        "output": [],
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                },
+            ]
+            sse = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+            return httpx.Response(
+                200,
+                text=sse,
+                headers={"content-type": "text/event-stream"},
+            )
+        raise AssertionError(f"Unexpected HTTP request: {request.method} {request.url}")
+
+    async_client_type = httpx.AsyncClient
+
+    def create_http_client(**kwargs: Any) -> httpx.AsyncClient:
+        return async_client_type(transport=httpx.MockTransport(handler), **kwargs)
+
+    class SmallWindowCodexClient(FakeCodexClient):
+        async def context_window(self, model: str) -> int | None:
+            return 1
+
+    provider = OpenAICompatibleProvider(
+        wire_api="responses",
+        base_url="https://custom.invalid/v1",
+        api_key="test-secret",
+        reasoning_effort_map={"xhigh": "high"},
+    )
+    config = GatewayConfig(
+        custom_providers={"custom": provider},
+        model_map={
+            "sonnet": "custom:vendor/model-a",
+            "haiku": "custom:vendor/model-b",
+            "opus": "codex:source",
+        },
+        compaction_model="custom:vendor/model-a",
+        context_window_map={"custom:vendor/model-a": 1},
+        reasoning_effort_override="xhigh",
+        model_reasoning_effort_map={
+            "custom:vendor/model-a": {"xhigh": "low", "medium": "low"},
+        },
+        model_reasoning_summary_map={"custom:vendor/model-a": False},
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(server, "CodexAuthManager", AvailableCodexAuthManager)
+    monkeypatch.setattr(server, "CodexClient", SmallWindowCodexClient)
+    monkeypatch.setattr(server, "KimiAuthManager", AvailableKimiAuthManager)
+    monkeypatch.setattr(server, "KimiClient", FakeKimiClient)
+    monkeypatch.setattr(server, "GrokAuthManager", AvailableGrokAuthManager)
+    monkeypatch.setattr(server, "GrokClient", FakeGrokClient)
+    monkeypatch.setattr(
+        server, "httpx", SimpleNamespace(AsyncClient=create_http_client)
+    )
+
+    with TestClient(server.create_app(config), base_url="http://127.0.0.1:8787") as client:
+        resp_a = client.post(
+            "/v1/messages",
+            json={
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp_a.status_code == 200
+
+        resp_b = client.post(
+            "/v1/messages",
+            json={
+                "model": "claude-haiku-4-5",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp_b.status_code == 200
+
+        resp_probe = client.post(
+            "/admin/test",
+            json={"target": "custom:vendor/model-a"},
+        )
+        assert resp_probe.status_code == 200
+        assert resp_probe.json()["ok"] is True
+
+        resp_compact = client.post(
+            "/v1/messages",
+            json=_compaction_body("claude-opus-4-6", max_tokens=32),
+        )
+        assert resp_compact.status_code == 200
+
+    assert len(captured) == 4
+    ordinary_a, ordinary_b, probe_a, compaction_a = captured
+
+    assert ordinary_a["model"] == "vendor/model-a"
+    assert ordinary_a["reasoning"] == {"effort": "low"}
+
+    assert ordinary_b["model"] == "vendor/model-b"
+    assert ordinary_b["reasoning"] == {"effort": "high", "summary": "auto"}
+
+    assert probe_a["model"] == "vendor/model-a"
+    assert probe_a["reasoning"] == {"effort": "low"}
+
+    assert compaction_a["model"] == "vendor/model-a"
+    assert compaction_a["reasoning"] == {"effort": "low"}

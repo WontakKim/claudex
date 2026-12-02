@@ -57,9 +57,10 @@ Custom providers are edited in `settings.json` only; the dashboard does not
 provide provider CRUD. Restart the daemon after changing a provider definition.
 `CLAUDEX_CUSTOM_PROVIDERS` accepts the same `custom_providers` object as
 JSON-encoded text and, when set, replaces the `settings.json` value.
-`CLAUDEX_CUSTOM_PROVIDERS=''` disables all custom providers; a `model_map` or
-`context_window_map` target that still names one of them then fails startup as
-an unknown provider prefix.
+`CLAUDEX_CUSTOM_PROVIDERS=''` disables all custom providers; a `model_map`,
+`context_window_map`, `model_reasoning_effort_map`, or
+`model_reasoning_summary_map` target that still names one of them then fails
+startup as an unknown or non-applicable provider prefix.
 
 ## OpenAI-compatible schema
 
@@ -92,18 +93,21 @@ upstream rejects `minimal` and `medium` but accepts `low`:
 }
 ```
 
-The map applies to every model routed through that provider. Each outgoing
-`reasoning.effort` is looked up once immediately before transmission, after
-Claude-to-Responses translation and any global `reasoning_effort` override.
-Only explicit matches are replaced; mappings are not chained. Unlisted values,
-missing reasoning fields, and other request fields are preserved. An omitted
-map or `{}` preserves the default behavior. Connection-test requests use the
-same mapping. This setting does not select a vendor, infer model capabilities,
-or send vLLM-specific template parameters. It is not supported by the
-Anthropic-compatible family.
+The map applies to every model routed through that provider unless overridden
+for a specific target by `model_reasoning_effort_map` (see
+[Target-scoped reasoning policies](#target-scoped-reasoning-policies)). Each
+outgoing `reasoning.effort` is looked up once immediately before transmission,
+after Claude-to-Responses translation and any global `reasoning_effort`
+override. Only explicit matches are replaced; mappings are not chained.
+Unlisted values, missing reasoning fields, and other request fields are
+preserved. An omitted map or `{}` preserves the default behavior.
+Connection-test requests use the same mapping. This setting does not select a
+vendor, infer model capabilities, or send vLLM-specific template parameters. It
+is not supported by the Anthropic-compatible family.
 
 A mapped request uses the existing Claude-to-Responses translation path. Apart
-from the optional effort mapping, the translated payload is sent as produced:
+from the optional effort mapping and target-scoped summary omission, the
+translated payload is sent as produced:
 custom providers do not receive the built-in Codex or Grok payload sanitizers,
 `max_output_tokens` injection, or automatic reasoning-effort clamping.
 Context-overflow phrase detection may not recognize
@@ -138,6 +142,103 @@ other [Responses routes](providers.md#mcp-tool-search-and-context-usage):
   Node.js runtime bundled in its `playwright` dependency. If that runtime is
   missing, a request whose active tool schemas contain a regex is rejected with
   `400`.
+
+### Target-scoped reasoning policies
+
+When a single custom `openai_compatible` provider serves models with different
+reasoning requirements, two top-level settings override reasoning transmission
+for exact `<provider>:<upstream-model-id>` targets:
+
+- `model_reasoning_effort_map` (`CLAUDEX_MODEL_REASONING_EFFORT_MAP`): optional;
+  defaults to `{}`. Maps exact `<provider>:<upstream-model-id>` keys to JSON
+  objects mapping effort strings to effort strings, using the same vocabulary as
+  `reasoning_effort_map` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+  or `max`).
+- `model_reasoning_summary_map` (`CLAUDEX_MODEL_REASONING_SUMMARY_MAP`):
+  optional; defaults to `{}`. Maps exact `<provider>:<upstream-model-id>` keys
+  to strict JSON booleans (`true` or `false`).
+
+Both settings are read at startup only; restart the gateway after editing
+`settings.json` or changing the environment variables. Setting either
+environment variable replaces the corresponding `settings.json` object, and an
+empty environment string (`""`) clears it to `{}`.
+
+**Scope and validation.** Keys must name a configured
+`custom_providers.openai_compatible` provider followed by `:` and a non-empty
+upstream model ID. Unknown providers, built-in providers (`codex`, `kimi`,
+`grok`, `claude`, `anthropic`), `anthropic_compatible` custom providers, missing
+prefixes, empty model IDs, duplicate canonical targets, invalid effort names,
+non-boolean summary values (such as `null`, `0`, `1`, `"true"`, or `"false"`),
+and non-object values (including JSON `null` in `settings.json`) abort startup.
+Model IDs are open-ended and are not checked against a live `/models` catalog.
+
+**Matching and transport boundary.** Keys match the exact final routed upstream
+model (`<provider>:<upstream-model-id>`), not Claude-facing aliases, prefixes,
+globs, or regular expressions. Both policies run in the shared OpenAI-compatible
+Responses client immediately before transmission, so ordinary `/v1/messages`
+calls, custom compaction reroute destinations, and `/admin/test` probes all
+apply the same rule to their final upstream model.
+
+**Effort precedence and one-pass lookup.** After Claude-to-Responses translation
+and any global `reasoning_effort` override, the gateway inspects the original
+outbound `reasoning.effort` once:
+
+1. If the exact target has an entry in `model_reasoning_effort_map` containing
+   that original effort, its mapped value is sent.
+2. Otherwise, if the provider's `reasoning_effort_map` contains that original
+   effort, the provider's mapped value is sent.
+3. Otherwise, the original effort is sent unchanged.
+
+Mappings are never chained: a target-map result is not re-looked up in either
+map. An empty target map (`{}`) adds no overrides and falls back to the
+provider-wide `reasoning_effort_map`.
+
+**Independent summary control.** `model_reasoning_summary_map` operates
+independently of effort mapping:
+
+- `false` removes only `reasoning.summary` when it is present in the outbound
+  `reasoning` object.
+- `true` or an absent target preserves existing behavior.
+- Neither value creates a missing `reasoning` or `reasoning.summary` field, and
+  neither removes `include`, `input` reasoning items, or any other request
+  field.
+
+For example, when a provider-wide fallback maps `xhigh` to `high`, but one
+model (`wrtn:zai/glm-5.4`) also rejects `medium` and rejects
+`reasoning.summary`:
+
+```json
+{
+  "model_map": {
+    "sonnet": "wrtn:zai/glm-5.4"
+  },
+  "custom_providers": {
+    "openai_compatible": {
+      "wrtn": {
+        "wire_api": "responses",
+        "base_url": "https://responses.example/api/v1",
+        "api_key": "replace-with-static-key",
+        "reasoning_effort_map": {
+          "xhigh": "high"
+        }
+      }
+    }
+  },
+  "model_reasoning_effort_map": {
+    "wrtn:zai/glm-5.4": {
+      "medium": "low"
+    }
+  },
+  "model_reasoning_summary_map": {
+    "wrtn:zai/glm-5.4": false
+  }
+}
+```
+
+With this configuration, requests routed to `wrtn:zai/glm-5.4` map `medium` to
+`low` (from the target map), fall back to mapping `xhigh` to `high` (from the
+provider map), and omit `reasoning.summary`, while other models on `wrtn` keep
+only the provider-wide `xhigh` -> `high` fallback and default summary behavior.
 
 ## Anthropic-compatible schema
 
