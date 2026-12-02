@@ -1169,6 +1169,28 @@ class _AskExecution:
         await self._rediscover(target, check, _monotonic() + PRO_CONTROL_RECOVERY_SECONDS)
         return True
 
+    async def _recover_power_step(self) -> dict[str, Any]:
+        """Re-establish Power feedback after a key press was not verified.
+
+        Only a Power locator that no longer matches a single contract-satisfying
+        control may be rediscovered, at most once per ask; a locator that still
+        matches is never replaced.
+        """
+        reason = "ChatGPT Power did not advance as verified"
+        check = await self._check_locator("power")
+        if check.verdict == "fault" and check.candidates == 1 and "power" not in self.rediscovered_targets:
+            await self._rediscover("power", check, _monotonic() + PRO_CONTROL_RECOVERY_SECONDS)
+            feedback = await self._wait_for_pro_feedback()
+            if feedback is None:
+                self._settle_rediscovered("power", "failure", reason)
+                raise GptProAskError(
+                    "locator_unresolved",
+                    "the rediscovered ChatGPT Power control did not provide feedback",
+                )
+            return feedback
+        self._settle_rediscovered("power", "failure", reason)
+        raise GptProAskError("locator_unresolved", f"{reason} ({check.describe()})")
+
     async def _select_pro(self) -> None:
         # The Power status in the open menu establishes Pro. A closed picker shows a level
         # without naming its control, so its label only confirms that Pro stays selected.
@@ -1197,9 +1219,9 @@ class _AskExecution:
             next_feedback = await self._wait_for_pro_feedback(feedback)
             if (next_feedback is None or next_feedback["position"] != feedback["position"] + 1 or
                     (next_feedback["min"], next_feedback["max"]) != (feedback["min"], feedback["max"])):
-                self._settle_rediscovered("power", "failure", "the Power control did not advance as verified")
-                raise GptProAskError("locator_unresolved", "ChatGPT Power did not advance as verified")
-            feedback = next_feedback
+                feedback = await self._recover_power_step()
+            else:
+                feedback = next_feedback
         if feedback["level"] != "Pro":
             raise GptProAskError("locator_unresolved", "ChatGPT Power did not reach Pro")
         await self._act_on_pro_control("power", "Escape", feedback)

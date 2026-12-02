@@ -37,7 +37,7 @@ _PAGE = """
 </div>
 <script>
 const config = CONFIG;
-const levels = config.levels ?? ['Instant', 'Medium', 'High', 'Extra High', 'Pro'];
+let levels = config.levels ?? ['Instant', 'Medium', 'High', 'Extra High', 'Pro'];
 let level = config.level ?? 1;
 window.actions = [];
 const picker = () => document.getElementById('picker');
@@ -79,7 +79,9 @@ if (config.modelBadge) {
 }
 draw();
 drawCaption();
-if (['power', 'both'].includes(config.drift)) {
+// Power drift removes the control's selector marker and adds a visible copy of the menu
+// outside the composer, leaving one contract-satisfying candidate in the linked menu.
+const driftPower = () => {
   menu.querySelector('[aria-label=Power]').removeAttribute('data-reasoning-slider');
   const unrelated = menu.cloneNode(true);
   unrelated.id = 'unrelated-menu';
@@ -88,7 +90,9 @@ if (['power', 'both'].includes(config.drift)) {
   unrelated.querySelector('[aria-label=Power]').setAttribute('aria-describedby', 'unrelated-feedback');
   unrelated.hidden = false;
   document.body.append(unrelated);
-}
+};
+if (['power', 'both'].includes(config.drift)) driftPower();
+let keyCount = 0;
 const power = menu.querySelector('[aria-label=Power]');
 if (config.problem === 'missing-picker') picker().hidden = true;
 if (config.delayedPicker) picker().hidden = true;
@@ -133,11 +137,21 @@ document.addEventListener('keydown', event => {
     if (config.replaceForm === 'close') replaceForm();
   }
   if (event.key === 'ArrowRight' && event.target === menu.querySelector('[aria-label=Power]')) {
+    keyCount += 1;
     actions.push(['key', levels[level]]);
-    if (config.stalledKey) return;
+    if (config.stalledKey || (config.stallAfter != null && keyCount > config.stallAfter)) return;
     level = Math.min(level + 1, levels.length - 1);
     draw();
     if (config.replaceForm === 'key') replaceForm();
+    if (config.ambiguousOnKey === keyCount) power.after(power.cloneNode(true));
+    if (config.driftOnKey === keyCount) {
+      driftPower();
+      if (config.driftedLevels) {
+        levels = config.driftedLevels;
+        level = 0;
+        draw();
+      }
+    }
   }
 });
 document.addEventListener('input', () => actions.push(['input', levels[level]]));
@@ -156,7 +170,7 @@ document.addEventListener('submit', event => {
 
 async def _run_ask(
     tmp_path: Path, config: dict, *, conversation_id=None, expect_failure=False,
-    healer=None, attachment=False, book=None, signed_in=True,
+    healer=None, attachment=False, book=None, signed_in=True, errors=None,
 ):
     async with async_playwright() as playwright:
         executable = Path(playwright.chromium.executable_path)
@@ -235,6 +249,8 @@ async def _run_ask(
                     assert error.value.failure == expected
                     assert execution.evidence.submission == 'not_attempted'
                     assert not book.pending
+                    if errors is not None:
+                        errors.append(str(error.value))
                 else:
                     outcome = await execution.run()
                     assert outcome.text == 'synthetic response'
@@ -459,6 +475,105 @@ def test_a_healed_power_control_that_does_not_move_is_not_cached_and_backs_off(t
     assert len(healer.calls) == 1
 
 
+def test_power_that_drifts_after_a_key_is_rediscovered_and_selection_resumes(tmp_path):
+    healer = _StructuralHealer()
+    actions = asyncio.run(_run_ask(tmp_path, {'driftOnKey': 1}, healer=healer))
+    assert actions[:4] == [
+        ['open', 'Medium'], ['key', 'Medium'], ['key', 'High'], ['key', 'Extra High'],
+    ]
+    assert actions[4:-1] and all(action == ['input', 'Pro'] for action in actions[4:-1])
+    assert actions[-1] == ['send', 'Pro']
+    assert len(healer.calls) == 1
+    assert locators.LocatorBook(tmp_path / 'locators.json').selector_for('en', 'power') != (
+        locators.SEED_SELECTORS['power']
+    )
+
+
+@pytest.mark.parametrize(('key_before_drift', 'expected_keys'), [
+    (2, [['key', 'Medium'], ['key', 'High'], ['key', 'Extra High']]),
+    (3, [['key', 'Medium'], ['key', 'High'], ['key', 'Extra High']]),
+])
+def test_a_rediscovered_power_control_resumes_from_its_current_level(
+    tmp_path, key_before_drift, expected_keys,
+):
+    healer = _StructuralHealer()
+    # Level Medium needs three keys to reach Pro. Drift on the second key leaves the control at
+    # Extra High, so exactly one further key is verified from that position. Drift on the third
+    # leaves it at Pro, where another key would be an unneeded change.
+    config = {'driftOnKey': key_before_drift}
+    actions = asyncio.run(_run_ask(tmp_path, config, healer=healer))
+    assert [action for action in actions if action[0] == 'key'] == expected_keys
+    assert actions[0] == ['open', 'Medium'] and actions[-1] == ['send', 'Pro']
+    assert actions[1:-1] and all(action[0] in ('key', 'input') for action in actions[1:-1])
+    assert len(healer.calls) == 1
+    assert locators.LocatorBook(tmp_path / 'locators.json').selector_for('en', 'power') != (
+        locators.SEED_SELECTORS['power']
+    )
+
+
+def test_a_rediscovered_power_control_that_stops_moving_fails_once_without_caching(tmp_path):
+    healer = _StructuralHealer()
+    errors = []
+    # The first key moves Medium to High and drifts the control; the rediscovered control
+    # then ignores every further key.
+    config = {'driftOnKey': 1, 'stallAfter': 1}
+    actions = asyncio.run(_run_ask(
+        tmp_path, config, expect_failure=True, healer=healer, errors=errors,
+    ))
+    assert actions[0] == ['open', 'Medium']
+    key_attempts = [action for action in actions[1:] if action[0] == 'key']
+    assert key_attempts == [['key', 'Medium'], ['key', 'High']]
+    assert len(healer.calls) == 1
+    book = locators.LocatorBook(tmp_path / 'locators.json')
+    assert book.selector_for('en', 'power') == locators.SEED_SELECTORS['power']
+    assert book.refusal('en', 'power') is not None
+    assert not book.pending
+    # The rediscovered selector matches the control, which ignores keys; it is not replaced again.
+    assert errors == [
+        'ChatGPT Power did not advance as verified '
+        '(selector matches=1, contract matches=1, page candidates=1, lang=en)'
+    ]
+
+
+@pytest.mark.parametrize('problem', ['ambiguous', 'backoff'])
+def test_post_key_power_recovery_needs_one_candidate_and_an_available_healer(tmp_path, problem):
+    config = {'driftOnKey': 1} if problem == 'backoff' else {'ambiguousOnKey': 1}
+    book = locators.LocatorBook(tmp_path / 'locators.json', healer=_StructuralHealer())
+    if problem == 'backoff':
+        # An earlier post-key rediscovery whose control then stopped moving leaves the backoff.
+        asyncio.run(_run_ask(
+            tmp_path, {'driftOnKey': 1, 'stallAfter': 1}, expect_failure=True, book=book,
+        ))
+        assert locators.LocatorBook(tmp_path / 'locators.json').refusal('en', 'power') is not None
+    healer = _StructuralHealer()
+    errors = []
+    actions = asyncio.run(_run_ask(
+        tmp_path, config, expect_failure=True, healer=healer, book=book, errors=errors,
+    ))
+    assert actions == [['open', 'Medium'], ['key', 'Medium']]
+    assert healer.calls == []
+    assert book.selector_for('en', 'power') == locators.SEED_SELECTORS['power']
+    # An ambiguous control is not a failed rediscovery, so it must not start a backoff.
+    assert (book.refusal('en', 'power') is not None) is (problem == 'backoff')
+
+
+def test_a_rediscovered_power_control_resumes_from_its_new_range(tmp_path):
+    healer = _StructuralHealer()
+    # The first key drifts the control and replaces the five-level range with three levels
+    # at index zero (Low), so selection resumes from the new range and position.
+    actions = asyncio.run(_run_ask(tmp_path, {
+        'driftOnKey': 1, 'driftedLevels': ['Low', 'High', 'Pro'],
+    }, healer=healer))
+    assert [action for action in actions if action[0] == 'key'] == [
+        ['key', 'Medium'], ['key', 'Low'], ['key', 'High'],
+    ]
+    assert actions[0] == ['open', 'Medium'] and actions[-1] == ['send', 'Pro']
+    assert len(healer.calls) == 1
+    assert locators.LocatorBook(tmp_path / 'locators.json').selector_for('en', 'power') != (
+        locators.SEED_SELECTORS['power']
+    )
+
+
 def test_picker_can_hydrate_after_the_composer(tmp_path):
     actions = asyncio.run(_run_ask(tmp_path, {'level': 4, 'delayedPicker': True}))
     assert actions[0] == ['open', 'Pro']
@@ -478,3 +593,14 @@ def test_attachments_wait_for_pro_selection(tmp_path, is_available):
     ]
     assert actions[5:-1] and all(action == ['input', 'Pro'] for action in actions[5:-1])
     assert actions[-1] == ['send', 'Pro']
+
+
+def test_a_power_control_that_still_matches_is_not_rediscovered_after_an_unverified_key(tmp_path):
+    healer = _StructuralHealer()
+    errors = []
+    asyncio.run(_run_ask(tmp_path, {'stalledKey': True}, expect_failure=True, healer=healer, errors=errors))
+    assert healer.calls == []
+    assert not (tmp_path / 'locators.json').exists()
+    assert len(errors) == 1
+    assert 'Power did not advance as verified' in errors[0]
+    assert 'still fails after rediscovery' not in errors[0]
