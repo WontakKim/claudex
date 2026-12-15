@@ -42,6 +42,9 @@ let level = config.level ?? 1;
 window.actions = [];
 const picker = () => document.getElementById('picker');
 const menu = document.getElementById('menu');
+const feedback = document.getElementById('feedback');
+const power = menu.querySelector('[aria-label=Power]');
+const slider = power.querySelector('[role=slider]');
 if (['picker', 'both'].includes(config.drift)) {
   picker().removeAttribute('data-composer-navigation-target');
   picker().className = 'synthetic-account-identifier';
@@ -67,10 +70,14 @@ const drawCaption = () => {
 };
 const draw = () => {
   picker().querySelector('.level').textContent = config.pickerAlwaysShowsPro ? 'Pro' : levels[level];
-  const slider = menu.querySelector('[role=slider]');
   slider.setAttribute('aria-valuemax', levels.length - 1);
   slider.setAttribute('aria-valuenow', level);
-  document.getElementById('feedback').textContent = `${levels[level]}, ${level+1} of ${levels.length}.`;
+  if (config.showSliderLevel) slider.setAttribute('aria-valuetext', levels[level]);
+  const ordinal = `${level+1} of ${levels.length}`;
+  feedback.textContent = config.statusText ?? `${levels[level]}, ${ordinal}.`;
+  if (config.statusFormat === 'level') feedback.textContent = levels[level];
+  if (config.statusFormat === 'parentheses') feedback.textContent = `${levels[level]} (${ordinal})`;
+  if (config.statusFormat === 'fraction') feedback.textContent = `${levels[level]}, ${level+1}/${levels.length}`;
 };
 // A model badge before the level gives the closed picker a label such as '6 Pro'.
 if (config.modelBadge) {
@@ -82,7 +89,8 @@ drawCaption();
 // Power drift removes the control's selector marker and adds a visible copy of the menu
 // outside the composer, leaving one contract-satisfying candidate in the linked menu.
 const driftPower = () => {
-  menu.querySelector('[aria-label=Power]').removeAttribute('data-reasoning-slider');
+  power.removeAttribute('data-reasoning-slider');
+  if (config.dropDescriptionOnDrift) power.removeAttribute('aria-describedby');
   const unrelated = menu.cloneNode(true);
   unrelated.id = 'unrelated-menu';
   unrelated.setAttribute('aria-labelledby', 'unrelated-picker');
@@ -93,7 +101,17 @@ const driftPower = () => {
 };
 if (['power', 'both'].includes(config.drift)) driftPower();
 let keyCount = 0;
-const power = menu.querySelector('[aria-label=Power]');
+if (config.noDescription || config.noStatus) power.removeAttribute('aria-describedby');
+if (config.noStatus) feedback.remove();
+if (config.problem === 'slider-offer') slider.setAttribute('aria-valuetext', 'Try Pro');
+if (config.problem === 'slider-range') slider.setAttribute('aria-valuemin', '2');
+if (config.problem === 'unsafe-bound') slider.setAttribute('aria-valuemax', '9007199254740993');
+if (config.problem === 'disabled-slider') slider.setAttribute('aria-disabled', 'true');
+if (config.shortcuts) power.setAttribute('aria-keyshortcuts', config.shortcuts);
+if (config.problem === 'wrong-description') power.setAttribute('aria-describedby', 'other');
+if (config.problem === 'duplicate-status') feedback.after(Object.assign(feedback.cloneNode(true), {id: ''}));
+if (config.problem === 'outside-status') document.body.append(feedback);
+if (config.problem === 'other-owner') menu.querySelector('button').setAttribute('aria-describedby', feedback.id);
 if (config.problem === 'missing-picker') picker().hidden = true;
 if (config.delayedPicker) picker().hidden = true;
 window.hydratePicker = () => setTimeout(() => { picker().hidden = false; }, 200);
@@ -111,6 +129,7 @@ upgrade.type = 'button';
 upgrade.textContent = 'Upgrade';
 upgrade.onclick = () => actions.push(['upgrade']);
 menu.append(upgrade);
+if (config.problem === 'button-owner') upgrade.append(feedback);
 window.changeProof = () => {
   if (config.boundary === 'rebadged') picker().querySelector('.badge').textContent = '7';
   else if (config.boundary !== 'unreadable') {
@@ -136,7 +155,11 @@ document.addEventListener('keydown', event => {
     drawCaption();
     if (config.replaceForm === 'close') replaceForm();
   }
-  if (event.key === 'ArrowRight' && event.target === menu.querySelector('[aria-label=Power]')) {
+  if (event.key !== 'Escape' && event.target.closest('[aria-label=Power]')) {
+    if (event.key !== 'ArrowRight' || event.target !== power) {
+      actions.push(['unexpected-key', event.key]);
+      return;
+    }
     keyCount += 1;
     actions.push(['key', levels[level]]);
     if (config.stalledKey || (config.stallAfter != null && keyCount > config.stallAfter)) return;
@@ -380,6 +403,63 @@ class _StructuralHealer:
         return '{"status":"selected","candidate":0}'
 
 
+@pytest.mark.parametrize('config', [
+    pytest.param({'noDescription': True}, id='unique-status'),
+    pytest.param({'shortcuts': 'ArrowRight'}, id='right-shortcut'),
+    pytest.param({'statusFormat': 'parentheses'}, id='ordinal-parentheses'),
+    pytest.param({'statusFormat': 'fraction'}, id='ordinal-fraction'),
+    pytest.param({'noStatus': True, 'showSliderLevel': True}, id='slider-only'),
+    pytest.param({'showSliderLevel': True, 'statusFormat': 'level'}, id='level-only-with-slider'),
+])
+def test_power_feedback_recovers_locally(tmp_path, config):
+    healer = _StructuralHealer()
+    actions = asyncio.run(_run_ask(tmp_path, config, healer=healer))
+    assert actions[:4] == [
+        ['open', 'Medium'], ['key', 'Medium'], ['key', 'High'], ['key', 'Extra High'],
+    ]
+    assert actions[4:-1] and all(action == ['input', 'Pro'] for action in actions[4:-1])
+    assert actions[-1] == ['send', 'Pro']
+    assert healer.calls == []
+
+
+@pytest.mark.parametrize('config', [
+    pytest.param({'shortcuts': 'ArrowLeft'}, id='no-right-shortcut'),
+    pytest.param({'problem': 'wrong-description'}, id='wrong-link'),
+    pytest.param({'noDescription': True, 'problem': 'duplicate-status'}, id='ambiguous-status'),
+    pytest.param({'noDescription': True, 'problem': 'outside-status'}, id='outside-menu'),
+    pytest.param({'noDescription': True, 'problem': 'other-owner'}, id='other-owner'),
+    pytest.param({'noDescription': True, 'problem': 'button-owner'}, id='button-owner'),
+    pytest.param({'noDescription': True, 'statusText': 'Pro, 5 of 5.'}, id='wrong-position'),
+    pytest.param({'noDescription': True, 'statusText': 'System update, 2 of 5.'}, id='unrelated-ordinal'),
+    pytest.param({'statusText': 'Pro (2 of 4)'}, id='ordinal-wrong-total'),
+    pytest.param({'statusText': 'Upgrade to Pro, 2 of 5.'}, id='ordinal-not-a-level'),
+    pytest.param({'noStatus': True}, id='slider-numbers-only'),
+    pytest.param({'statusFormat': 'level'}, id='level-only-without-slider-text'),
+    pytest.param({'showSliderLevel': True, 'statusText': 'Pro'}, id='level-only-conflict'),
+    pytest.param({'noStatus': True, 'problem': 'slider-offer'}, id='slider-offer'),
+    pytest.param({'showSliderLevel': True, 'statusText': 'Pro, 2 of 5.'}, id='slider-conflict'),
+    pytest.param({'showSliderLevel': True, 'statusText': 'Medium, 2 of 4.'}, id='slider-wrong-count'),
+    pytest.param({'showSliderLevel': True, 'statusText': 'unknown'}, id='slider-bad-status'),
+    pytest.param({'showSliderLevel': True, 'noStatus': True, 'problem': 'slider-range'}, id='slider-range'),
+    pytest.param({'showSliderLevel': True, 'noStatus': True, 'problem': 'unsafe-bound'}, id='unsafe-bound'),
+    pytest.param({'problem': 'disabled-slider'}, id='disabled-slider'),
+])
+def test_unverified_power_feedback_never_receives_a_key_or_prompt(tmp_path, config):
+    healer = _StructuralHealer()
+    actions = asyncio.run(_run_ask(
+        tmp_path, {**config, 'pickerAlwaysShowsPro': True}, expect_failure=True, healer=healer,
+    ))
+    assert actions == [['open', 'Medium']]
+    assert healer.calls == []
+
+
+def test_an_unfamiliar_intermediate_level_with_a_verified_ordinal_can_advance(tmp_path):
+    actions = asyncio.run(_run_ask(tmp_path, {'levels': ['Instant', 'Standard', 'Pro']}))
+    assert actions[:2] == [['open', 'Standard'], ['key', 'Standard']]
+    assert actions[2:-1] and all(action == ['input', 'Pro'] for action in actions[2:-1])
+    assert actions[-1] == ['send', 'Pro']
+
+
 def test_picker_drift_heals_only_the_composer_control_after_proof(tmp_path):
     healer = _StructuralHealer()
     actions = asyncio.run(_run_ask(tmp_path, {'drift': 'picker'}, healer=healer))
@@ -411,6 +491,45 @@ def test_power_drift_heals_in_the_linked_menu_ignoring_other_portals(tmp_path, d
     assert locators.LocatorBook(tmp_path / 'locators.json').selector_for('en', 'power') != (
         locators.SEED_SELECTORS['power']
     )
+
+
+_LEGACY_POWER_SELECTOR = '[role="menuitem"][aria-label="Power"][aria-keyshortcuts][aria-describedby]'
+
+
+def test_deterministic_power_fallback_does_not_need_a_healer(tmp_path):
+    book = locators.LocatorBook(tmp_path / 'locators.json')
+    book.record_success('en', 'power', _LEGACY_POWER_SELECTOR)
+    actions = asyncio.run(_run_ask(tmp_path, {'noDescription': True}, book=book))
+    assert actions[0] == ['open', 'Medium'] and actions[-1] == ['send', 'Pro']
+
+
+@pytest.mark.parametrize('drift', [
+    pytest.param({'drift': 'power', 'dropDescriptionOnDrift': True}, id='open'),
+    pytest.param({'driftOnKey': 1, 'dropDescriptionOnDrift': True}, id='after-key'),
+    pytest.param({'noDescription': True, 'driftOnKey': 1}, id='after-built-in-fallback'),
+])
+def test_combined_power_drift_heals_once_and_reuses_the_proven_selector(tmp_path, drift):
+    healer = _StructuralHealer()
+    book = locators.LocatorBook(tmp_path / 'locators.json', healer=healer)
+    book.record_success('en', 'power', _LEGACY_POWER_SELECTOR)
+    config = {**drift, 'shortcuts': 'ArrowRight', 'statusFormat': 'parentheses'}
+    for current_book in (book, None):
+        actions = asyncio.run(_run_ask(tmp_path, config, book=current_book))
+        assert actions[:4] == [
+            ['open', 'Medium'], ['key', 'Medium'], ['key', 'High'], ['key', 'Extra High'],
+        ]
+        assert actions[4:-1] and all(action == ['input', 'Pro'] for action in actions[4:-1])
+        assert actions[-1] == ['send', 'Pro']
+    assert len(healer.calls) == 1
+    assert 'Medium' not in healer.calls[0] and 'High' not in healer.calls[0]
+
+
+def test_combined_power_drift_with_ambiguous_status_cannot_be_healed(tmp_path):
+    healer = _StructuralHealer()
+    config = {'driftOnKey': 1, 'dropDescriptionOnDrift': True, 'problem': 'duplicate-status'}
+    actions = asyncio.run(_run_ask(tmp_path, config, expect_failure=True, healer=healer))
+    assert actions == [['open', 'Medium'], ['key', 'Medium']]
+    assert healer.calls == []
 
 
 def test_power_change_after_setup_aborts_before_first_input(tmp_path):

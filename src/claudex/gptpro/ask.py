@@ -872,6 +872,10 @@ class _AskExecution:
                 "locator_unresolved", f"the ChatGPT {target} locator failed ({check.describe()}) "
                 f"and rediscovery did not recover it: {exc}",
             ) from exc
+        # Falling back from a stale saved selector to the built-in Power selector
+        # leaves one structural recovery available if that marker drifts on a key.
+        if target == "power" and result.attempt_id is None and result.selector == locators.SEED_SELECTORS[target]:
+            self.rediscovered_targets.remove(target)
         self.locator_selectors[target] = result.selector
         self.unproven_locators[target] = result
 

@@ -420,20 +420,42 @@ PRO_CONTROLS_JS = r"""
   const menu = menus.length === 1 ? menus[0] : null;
   const describePower = element => {
     const sliders = [...element.querySelectorAll('[role="slider"]')];
-    const statuses = [...menu.querySelectorAll('[role="status"][id]')].filter(status =>
-      status.closest('[role="menu"]') === menu &&
-      (element.getAttribute('aria-describedby') || '').split(/\s+/).includes(status.id));
     const keys = (element.getAttribute('aria-keyshortcuts') || '').split(/\s+/);
-    if (!keys.includes('ArrowLeft') || !keys.includes('ArrowRight') ||
-        sliders.length !== 1 || statuses.length !== 1) return null;
+    if (!keys.includes('ArrowRight') || sliders.length !== 1 || !enabled(sliders[0])) return null;
     const slider = sliders[0];
     const numbers = ['aria-valuemin', 'aria-valuemax', 'aria-valuenow'].map(name => slider.getAttribute(name));
-    if (!numbers.every(value => /^\d+$/.test(value))) return null;
+    if (!numbers.every(value => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)))) return null;
     const [min, max, position] = numbers.map(Number);
-    const status = /^([^,]+), (\d+) of (\d+)\.?$/.exec(statuses[0].textContent.trim());
-    if (!status || min > position || position > max ||
-        Number(status[2]) !== position - min + 1 || Number(status[3]) !== max - min + 1) return null;
-    return {level: status[1].trim(), min, max, position};
+    if (min > position || position > max) return null;
+
+    const descriptions = element.getAttribute('aria-describedby')?.split(/\s+/);
+    const statuses = [...menu.querySelectorAll('[role="status"]')].filter(status =>
+      status.closest('[role="menu"]') === menu &&
+      (!descriptions || (status.id && descriptions.includes(status.id))));
+    if (statuses.length > 1 || (descriptions && !statuses.length)) return null;
+    const status = statuses[0];
+    if (!descriptions && status) {
+      const owner = status.closest('[role^="menuitem"], button, [role="button"], a[href], [role="link"]');
+      if (!visible(status) || (owner && owner !== element) ||
+          (status.id && menu.querySelector(`[aria-describedby~="${CSS.escape(status.id)}"]`))) return null;
+    }
+
+    // Without a linked ordinal, arbitrary menu text cannot establish an effort name.
+    const knownEffort = /^(Instant|Low|Medium|High|Extra High|Pro)$/;
+    const sliderLevel = slider.getAttribute('aria-valuetext')?.trim();
+    const text = status?.textContent.trim().replace(/\s+\(([^()]+)\)\.?$/, ', $1');
+    if (!status || text === sliderLevel) {
+      if (!knownEffort.test(sliderLevel)) return null;
+      return {level: sliderLevel, min, max, position};
+    }
+    const match = /^([^,]+),\s*(\d+)(?:\s+of\s+|\s*\/\s*)(\d+)\.?$/.exec(text);
+    if (!match || Number(match[2]) !== position - min + 1 || Number(match[3]) !== max - min + 1) return null;
+    const level = match[1].trim();
+    if (!descriptions && !knownEffort.test(level)) return null;
+    if (!/^[A-Za-z]+(?:[ -][A-Za-z]+)*$/.test(level) ||
+        (level !== 'Pro' && /\bPro\b/i.test(level))) return null;
+    if (sliderLevel !== undefined && sliderLevel !== level) return null;
+    return {level, min, max, position};
   };
   const powers = menu ? [...menu.querySelectorAll('[role="menuitem"][aria-label="Power"]')]
     .filter(element => element.closest('[role="menu"]') === menu && visible(element)) : [];
@@ -505,7 +527,7 @@ PRO_LOCATOR_SCOPE_JS = r"""
   const ui = (__CONTROLS__)(form, args.target === 'power' ? args.pickerSelector : '*', '*');
   if (args.target === 'power') {
     return {candidates: ui.powers, control: ui.power,
-      selector: '[role="menuitem"][aria-label="Power"][aria-keyshortcuts][aria-describedby]'};
+      selector: '[role="menuitem"][aria-label="Power"][aria-keyshortcuts]'};
   }
   return {
     candidates: ui.pickers, control: ui.picker,

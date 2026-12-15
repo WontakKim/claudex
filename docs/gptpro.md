@@ -350,18 +350,25 @@ does not establish that submission failed.
 For ordinary asks, including existing conversations and fallback attempts, the
 saved account must offer **Pro** in ChatGPT's **Thinking effort** picker. Before
 attaching files or entering the prompt, the gateway opens the composer's picker
-and reads the **Power** control's selection status. If the status already
-reports Pro, the gateway leaves the setting unchanged; otherwise it moves the
-Power control toward Pro using its keyboard shortcuts. It then closes the menu
-and checks that the picker shows Pro. It does not infer Pro from the picker's
+and reads the **Power** control in its linked menu. If Power already reports
+Pro, the gateway leaves it unchanged. Otherwise, it uses `ArrowRight` and
+checks for a one-position advance while the same control remains in place.
+After Power reports Pro, it closes the menu and checks that the picker still
+shows Pro. It does not infer Pro from the picker's
 label alone, the GPT model name, an account badge, or the highest available
 effort, and it does not open an upgrade flow.
 
 The supported display is English. The gateway recognizes the picker by its
-accessible name `Select ChatGPT model` or by a **Thinking effort** caption, and
-the menu by its **Power** control and the selection status `Pro, N of N`. A
-localized or unrecognized picker name, Power control, or selection status fails
-closed before Send; locator rediscovery cannot translate it.
+accessible name `Select ChatGPT model` or by a **Thinking effort** caption.
+Power must advertise `ArrowRight`; `ArrowLeft` is optional. The gateway checks
+statuses such as `Pro, 4 of 5`, `Pro (4 of 5)` or `Pro, 4/5` against the slider's
+position and range. Without a status link, the gateway can use the menu's sole
+status if it is visible and names a recognized effort. It rejects a status
+inside another menu item, button or link, or one that another element in the
+menu references via `aria-describedby`. If the status is absent or shows just
+the level, the slider itself must explicitly name a recognized effort. These
+checks run locally. Ambiguous, conflicting or unreadable feedback stops the ask
+with `locator_unresolved` before attachments or prompt entry.
 
 After the menu closes, the picker must still show Pro. The gateway recognizes
 `Pro` alone or under that caption on its own. For any other label that contains
@@ -479,11 +486,17 @@ require frequent client polling.
 ### Locator recovery
 
 The composer, Send button, model picker, and Power control can each be
-rediscovered at most once per ask. Composer and Send faults must persist for
-about four seconds; the picker and Power control must be uniquely identifiable
-in the intended composer or its linked menu. If the page does not offer readable
-Pro controls, the ask stops before submission. Rediscovery replaces selectors
-only: it cannot add access to Pro or translate an unrecognized effort display.
+rediscovered at most once per browser attempt. A fallback attempt that sends
+the question as an attachment has its own limit. Composer and Send faults must
+persist for about four seconds; the picker and Power control must be uniquely
+identifiable in the intended composer or its linked menu.
+
+Falling back from a saved Power selector to the built-in one does not use up
+that recovery. If the selector stops matching after a key press, the gateway
+can rediscover Power and resume from its newly verified position and range.
+It does not retry a stalled, still-matching control.
+Rediscovery replaces selectors only: it cannot add access to Pro or translate an
+unrecognized effort display.
 An unrecognized label on the closed picker is handled separately, by the label
 judgment described under [Pro selection before Send](#pro-selection-before-send).
 
