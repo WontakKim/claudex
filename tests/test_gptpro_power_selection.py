@@ -275,6 +275,7 @@ document.addEventListener('submit', async event => {
     echo.dataset.chatgptSearchMessageIds = 'synthetic-echo';
     echo.textContent = config.wrongEcho ? 'Unrelated question' : prompt;
     document.querySelector('main').prepend(echo);
+    if (config.wrongEcho) actions.push(['echo', echo.innerText]);
   };
   if (!config.afterSend) return showEcho();
   const response = await fetch('/backend-api/f/conversation/prepare', {method: 'POST'});
@@ -415,6 +416,8 @@ async def _run_ask(
                     assert error.value.failure == expected
                     assert execution.evidence.submission == expected_submission
                     execution._monitor_completion.assert_not_awaited()
+                    if config.get('streamId'):
+                        assert len(streams) == 1 and execution.marker in streams[0]['messages'][0]
                     assert book.pending == initial_pending
                     if errors is not None:
                         errors.append(str(error.value))
@@ -576,6 +579,19 @@ def test_send_in_flight_waits_for_nonce_echo_without_clicking(tmp_path, dialog, 
     config = {'level': 4, 'afterSend': dialog, 'streamId': stream_id, 'alreadySending': True}
     actions = asyncio.run(_run_ask(tmp_path, config, timeout_seconds=5))
     assert [action[0] for action in actions[actions.index(['send', 'Pro']):]] == ['send', 'prepare', 'shown']
+
+
+def test_send_in_flight_with_wrong_echo_remains_uncertain(tmp_path, monkeypatch):
+    monkeypatch.setattr(ask, 'ECHO_PROBE_TIMEOUT_SECONDS', 2)
+    config = {'level': 4, 'afterSend': _PRO_ADVISORY, 'streamId': _CONVERSATION_ID,
+              'alreadySending': True, 'wrongEcho': True}
+    actions = asyncio.run(_run_ask(
+        tmp_path, config, expect_failure='echo_timeout', expected_submission='uncertain', timeout_seconds=5,
+    ))
+    assert [action[0] for action in actions[actions.index(['send', 'Pro']):]] == [
+        'send', 'prepare', 'shown', 'echo',
+    ]
+    assert actions[-1] == ['echo', 'Unrelated question']
 
 
 @pytest.mark.parametrize(('dialog', 'endpoint'), [
