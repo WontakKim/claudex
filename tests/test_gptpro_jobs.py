@@ -78,7 +78,7 @@ def test_turn_rejection_lookup_matches_only_retained_thread_and_nonce(rejection:
     asyncio.run(scenario())
 
 
-def test_lifecycle_logs_submission_admission_and_success_without_content(
+def test_lifecycle_logs_bounded_question_preview_but_not_answer_body_or_nonce(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     now = 100.0
@@ -1103,7 +1103,10 @@ def test_answer_watchdog_ignores_negative_duration_samples() -> None:
     assert watchdog.execution_budget_seconds() == 900.0
 
 
-def test_successful_duration_samples_update_next_execution_budget() -> None:
+def test_successful_duration_samples_update_next_execution_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GPTPRO_MIN_EXECUTION_BUDGET_SECONDS", raising=False)
     now = 0.0
     durations = [100.0, 200.0, 300.0, 400.0, 500.0, 0.0]
     captured_timeouts: list[float | None] = []
@@ -1144,8 +1147,11 @@ def test_successful_duration_samples_update_next_execution_budget() -> None:
     ids=["minimum", "initial-maximum"],
 )
 def test_answer_watchdog_clamps_measured_budget(
-    duration_seconds: float, expected_budget_seconds: float
+    duration_seconds: float,
+    expected_budget_seconds: float,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("GPTPRO_MIN_EXECUTION_BUDGET_SECONDS", raising=False)
     watchdog = jobs.AnswerWatchdog(initial_budget_seconds=900.0)
 
     for _ in range(jobs.WATCHDOG_MIN_SAMPLES):
@@ -1190,7 +1196,10 @@ def test_answer_watchdog_environment_minimum_is_capped_by_ceiling(
     assert watchdog.execution_budget_seconds() == 300.0
 
 
-def test_failed_job_does_not_update_answer_watchdog() -> None:
+def test_failed_job_does_not_update_answer_watchdog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GPTPRO_MIN_EXECUTION_BUDGET_SECONDS", raising=False)
     now = 0.0
     captured_timeouts: list[float | None] = []
     watchdog = jobs.AnswerWatchdog(initial_budget_seconds=900.0)
