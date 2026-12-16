@@ -351,8 +351,8 @@ For ordinary asks, including existing conversations and fallback attempts, the
 saved account must offer **Pro** in ChatGPT's **Thinking effort** picker. Before
 attaching files or entering the prompt, the gateway opens the composer's picker
 and reads the **Power** control in its linked menu. If Power already reports
-Pro, the gateway leaves it unchanged. Otherwise, it uses `ArrowRight` and
-checks for a one-position advance while the same control remains in place.
+Pro, the gateway leaves it unchanged. Otherwise, on a slider it uses
+`ArrowRight` and checks for a one-position advance on the same range.
 After Power reports Pro, it closes the menu and checks that the picker still
 shows Pro. It does not infer Pro from the picker's
 label alone, the GPT model name, an account badge, or the highest available
@@ -360,7 +360,7 @@ effort, and it does not open an upgrade flow.
 
 The supported display is English. The gateway recognizes the picker by its
 accessible name `Select ChatGPT model` or by a **Thinking effort** caption.
-Power must advertise `ArrowRight`; `ArrowLeft` is optional. The gateway checks
+A Power slider must advertise `ArrowRight`; `ArrowLeft` is optional. The gateway checks
 statuses such as `Pro, 4 of 5`, `Pro (4 of 5)` or `Pro, 4/5` against the slider's
 position and range. The notice in `Pro, 6 of 6. Consumes usage faster` does not
 change those checks. Without a status link, the gateway can use the menu's sole
@@ -368,8 +368,30 @@ status if it is visible and names a recognized effort. It rejects a status
 inside another menu item, button or link, or one that another element in the
 menu references via `aria-describedby`. If the status is absent or shows just
 the level, the slider itself must explicitly name a recognized effort. These
-checks run locally. Ambiguous, conflicting or unreadable feedback stops the ask
-with `locator_unresolved` before attachments or prompt entry.
+checks run locally.
+
+If local checks cannot read Power and there is no eligible slider to
+rediscover, the gateway can ask the [locator recovery](#locator-recovery)
+model for one step at a time in the open menu. This option is unavailable once
+Power rediscovery has been attempted, even if it failed. Falling back to the
+built-in selector does not count as that attempt. Two cases are supported:
+
+- A linked slider status rearranges the level and ordinal or adds a short usage
+  notice, such as `Power: Pro — level 6 of 6. Higher usage applies`. The model
+  identifies which tokens describe the level, position and total. The gateway
+  checks these against the slider. If the format changed after a key press, the
+  position must have advanced exactly once on the same range; the key isn't replayed.
+- A **Power** or **Thinking effort** group offers explicit radio choices in the
+  linked menu or one linked submenu. The model can suggest opening the submenu.
+  The gateway then verifies its link to the trigger and reads its choices before
+  asking about a selection. It must observe Pro checked before closing the
+  menu. A click alone isn't proof.
+
+Before each action the gateway rechecks the original composer, the menu link
+and the relevant control state. It does not accept selectors or scripts from
+the model. If the menu is ambiguous, the advice is invalid, or the change
+can't be verified, the ask stops with `locator_unresolved` before attachments
+or prompt entry.
 
 After the menu closes, the picker must still show Pro. When ChatGPT marks the
 model name separately, the gateway checks that the adjacent effort reads `Pro`
@@ -501,15 +523,15 @@ Falling back from a saved Power selector to the built-in one does not use up
 that recovery. If the selector stops matching after a key press, the gateway
 can rediscover Power and resume from its newly verified position and range.
 It does not retry a stalled, still-matching control.
-Rediscovery replaces selectors only: it cannot add access to Pro or translate an
-unrecognized effort display.
-An unrecognized label on the closed picker is handled separately, by the label
-judgment described under [Pro selection before Send](#pro-selection-before-send).
+Rediscovery replaces selectors only. The separate menu recovery and closed
+picker label checks described under [Pro selection before Send](#pro-selection-before-send)
+cannot add access to Pro.
 
 The gateway asks `claude-sonnet-5-5` through its own `/v1/messages` endpoint.
-This follows `model_map` like any client request: a `sonnet` mapping routes the
-request to the mapped provider; otherwise it passes through to Anthropic. Label
-judgment sends its request the same way and needs the same setup as rediscovery.
+As for any client request, `model_map` checks the exact model name first,
+then uses the longest matching substring key, such as `sonnet`. With no
+match, the request passes through to Anthropic. Menu recovery and label
+judgment use the same route and setup as rediscovery.
 
 Rediscovery needs a model route that works without Claude Code's client
 credentials. Map `sonnet` to a configured backend with any authentication it
@@ -555,6 +577,18 @@ After the hour, one ask may rediscover again; a failure restarts the one-hour
 suspension. An unreachable gateway or rejected Messages request does not count
 as a failed rediscovery. Deleting `locators.json` returns to the built-in
 locators and clears the suspension.
+
+Open-menu recovery runs at most once per browser attempt, only before attaching
+files or entering the prompt. It needs at least 10 seconds left and respects
+picker and Power backoffs and suspensions. Within the ask deadline it has at
+most 60 seconds, three model requests and five actions, including each Escape.
+The provider receives the Pro goal, a failure code, the previous action and a
+summary of the control. For a collapsed submenu trigger the summary contains
+only the control kind and whether it is nested. A choice group adds recognized
+level names and the checked choice; a slider adds numbers and filtered status
+tokens. The request contains no raw HTML, identifiers, conversation or prompt
+text. The gateway does not save a menu strategy or use it to prove a new
+Power selector.
 
 Label judgment has no backoff or suspension. An ask whose closed picker label
 is not yet confirmed makes one request, bounded by 30 seconds.

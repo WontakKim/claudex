@@ -33,6 +33,8 @@ from claudex.gptpro.conversation import (
     is_trusted_origin_url,
 )
 from claudex.gptpro.locators import LocatorCheck, check_locator
+from claudex.gptpro.power_recovery import recover_power
+from claudex.gptpro.power_snapshot import POWER_SNAPSHOT_JS, POWER_TARGET_JS
 from claudex.gptpro.retry import (
     RetryAction,
     classify_backend_response,
@@ -396,6 +398,7 @@ class _AskExecution:
         self.locator_selectors: dict[str, str] = {}
         self.unproven_locators: dict[str, locators.RediscoveredLocator] = {}
         self.rediscovered_targets: set[str] = set()
+        self.has_attempted_power_recovery = False
         self.callbacks = callbacks if callbacks is not None else AskCallbacks()
         timeout_budget = (
             overall_timeout_seconds()
@@ -1089,12 +1092,16 @@ class _AskExecution:
 
     async def _act_on_pro_control(
         self, target: Literal["picker", "power"], key: str | None = None,
-        feedback: dict[str, Any] | None = None,
+        feedback: dict[str, Any] | None = None, *, recovery_action: str | None = None,
     ) -> None:
         from playwright.async_api import Error as PlaywrightError
 
-        args = {**self._pro_probe_args(), "feedback": feedback}
-        probe = PRO_PICKER_HANDLE_JS if target == "picker" else PRO_POWER_HANDLE_JS
+        if recovery_action is not None:
+            args = {**self._pro_probe_args(), "expected": feedback, "action": recovery_action}
+            probe = POWER_TARGET_JS
+        else:
+            args = {**self._pro_probe_args(), "feedback": feedback}
+            probe = PRO_PICKER_HANDLE_JS if target == "picker" else PRO_POWER_HANDLE_JS
         handle = None
         try:
             handle = await self._await_page_operation(
@@ -1122,8 +1129,9 @@ class _AskExecution:
             state = await self._pro_state()
             if predicate(state) or _monotonic() >= end:
                 return state
-            if not state and self.composer_selector is not None:
-                # Before entering any data, a uniquely verified replacement form is safe.
+            if not state and self.composer_selector is not None and not self.has_attempted_power_recovery:
+                # Only deterministic selection can rebind before entering data. Advice
+                # and the subsequent retention check belong to the original form.
                 check = await self._check_locator("composer", self.composer_selector)
                 if check.verdict == "valid":
                     previous_form = self.composer_form_handle
@@ -1172,7 +1180,108 @@ class _AskExecution:
         await self._rediscover(target, check, _monotonic() + PRO_CONTROL_RECOVERY_SECONDS)
         return True
 
-    async def _recover_power_step(self) -> dict[str, Any]:
+    @staticmethod
+    def _power_advanced(previous: dict, current: dict) -> bool:
+        return (
+            current["position"] == previous["position"] + 1
+            and current["min"] == previous["min"] and current["max"] == previous["max"]
+        )
+
+    async def _can_recover_power(self) -> bool:
+        from playwright.async_api import Error as PlaywrightError
+
+        await self._process_network_actions()
+        await self._check_authenticated()
+        if not is_trusted_origin_url(_page_url(self.page)):
+            return False
+        try:
+            if await self._await_page_operation(self.page.evaluate(CHALLENGE_DOM_PROBE_JS)):
+                raise GptProChallengeError("Cloudflare challenge markup was detected during Power recovery")
+            if await self._await_page_operation(
+                self.page.evaluate(VISIBLE_MODAL_PROBE_JS, {"modalSelector": MODAL_SELECTOR}),
+            ):
+                return False
+        except PlaywrightError:
+            return False
+        env = self.locator_environment or "unknown"
+        for target in ("picker", "power"):
+            if self.locator_book.refusal(env, target):
+                return False
+            pending = self.locator_book.pending.get((env, target))
+            if pending and (target == "power" or pending is not self.unproven_locators.get("picker")):
+                return False
+        return True
+
+    async def _recover_power_menu(self, form: Any, reason: str | None, before_key: dict | None = None) -> bool:
+        from playwright.async_api import Error as PlaywrightError
+
+        if form is None or form is not self.composer_form_handle or not reason or self.has_attempted_power_recovery:
+            return False
+        if "power" in self.rediscovered_targets:
+            return False
+        if self._remaining() < locators.MINIMUM_REDISCOVERY_SECONDS:
+            return False
+        self.has_attempted_power_recovery = True
+        previous = None
+
+        async def read_snapshot() -> dict | None:
+            return await self._await_page_operation(form.evaluate(POWER_SNAPSHOT_JS, self._pro_probe_args()))
+
+        async def observe() -> dict | None:
+            end = min(self.deadline, _monotonic() + PRO_CONTROL_WAIT_SECONDS)
+            while _monotonic() < end and await self._can_recover_power():
+                snapshot = await read_snapshot()
+                if previous is None and before_key is not None:
+                    if not snapshot or snapshot["kind"] != "slider" or not self._power_advanced(before_key, snapshot):
+                        return None
+                if previous is None or snapshot not in (None, previous):
+                    return snapshot
+                if snapshot is None and not (await self._pro_state()).get("linkedMenu"):
+                    return None
+                await self._pause(min(POLL_INTERVAL_SECONDS, end - _monotonic()))
+            return None
+
+        async def wait_for_close(nested: bool) -> bool:
+            end = min(self.deadline, _monotonic() + PRO_CONTROL_WAIT_SECONDS)
+            while _monotonic() < end and await self._can_recover_power():
+                state = await self._pro_state()
+                if state.get("picker") is True and state.get("expanded") is False:
+                    # aria-expanded may flip before the portalled menu disappears.
+                    if not await self._await_page_operation(
+                        self.page.evaluate(VISIBLE_MODAL_PROBE_JS, {"modalSelector": '[role="menu"]'}),
+                    ):
+                        return True
+                if nested and state.get("linkedMenu"):
+                    parent = await read_snapshot()
+                    if parent == {"kind": "submenu", "nested": False}:
+                        # The first Escape closed only the child. Recheck the collapsed
+                        # trigger just as for opening, but send Escape instead of clicking.
+                        await self._act_on_pro_control("power", "Escape", parent, recovery_action="open_submenu")
+                        nested = False
+                        continue
+                await self._pause(min(POLL_INTERVAL_SECONDS, end - _monotonic()))
+            return False
+
+        async def perform(action: str, snapshot: dict) -> bool:
+            nonlocal previous
+            if not await self._can_recover_power():
+                return False
+            key = {"advance": "ArrowRight", "close": "Escape", "select_pro": None, "open_submenu": None}[action]
+            await self._act_on_pro_control("power", key, snapshot, recovery_action=action)
+            previous = snapshot
+            return action != "close" or await wait_for_close(snapshot["nested"])
+
+        try:
+            recovered = await self._await_page_operation(recover_power(
+                healer=self.locator_book.healer, observe=observe, perform=perform,
+                reason=reason, remaining_seconds=self._remaining(),
+            ))
+        except PlaywrightError:
+            return False
+        self._ensure_deadline()
+        return recovered
+
+    async def _recover_power_step(self, check: LocatorCheck) -> dict[str, Any]:
         """Re-establish Power feedback after a key press was not verified.
 
         Only a Power locator that no longer matches a single contract-satisfying
@@ -1180,7 +1289,6 @@ class _AskExecution:
         matches is never replaced.
         """
         reason = "ChatGPT Power did not advance as verified"
-        check = await self._check_locator("power")
         if check.verdict == "fault" and check.candidates == 1 and "power" not in self.rediscovered_targets:
             await self._rediscover("power", check, _monotonic() + PRO_CONTROL_RECOVERY_SECONDS)
             feedback = await self._wait_for_pro_feedback()
@@ -1207,6 +1315,19 @@ class _AskExecution:
             raise GptProAskError("locator_unresolved", "the ChatGPT model picker is unavailable")
         if not state.get("expanded"):
             await self._act_on_pro_control("picker")
+        await self._select_power_and_close()
+        state = await self._wait_for_pro_state(self._has_selected_pro)
+        if not self._has_selected_pro(state):
+            await self._judge_closed_picker_label(state)
+        if self.has_attempted_power_recovery:
+            if not await self._can_recover_power() or not self._has_selected_pro(await self._pro_state()):
+                raise GptProAskError("locator_unresolved", "the ChatGPT composer did not retain Pro")
+        self._settle_rediscovered("picker", "success")
+        # Menu recovery proves a selection without using the structural Power selector.
+        self._settle_rediscovered("power", "abandon" if self.has_attempted_power_recovery else "success")
+
+    async def _select_power_and_close(self) -> None:
+        form = self.composer_form_handle
         feedback = await self._wait_for_pro_feedback()
         if feedback is None:
             check = await self._check_locator("power")
@@ -1215,6 +1336,8 @@ class _AskExecution:
                 feedback = await self._wait_for_pro_feedback()
             if feedback is None:
                 state = await self._pro_state()
+                if check.verdict == "wait" and await self._recover_power_menu(form, state.get("powerIssue")):
+                    return
                 logger.warning(
                     "ChatGPT Power unavailable: reason=%s expanded=%s linked_menu=%s "
                     "verdict=%s matched=%d eligible=%d candidates=%d rediscovery=%s",
@@ -1233,19 +1356,17 @@ class _AskExecution:
                 raise GptProAskError("locator_unresolved", "ChatGPT Power does not offer Pro")
             await self._act_on_pro_control("power", "ArrowRight", feedback)
             next_feedback = await self._wait_for_pro_feedback(feedback)
-            if (next_feedback is None or next_feedback["position"] != feedback["position"] + 1 or
-                    (next_feedback["min"], next_feedback["max"]) != (feedback["min"], feedback["max"])):
-                feedback = await self._recover_power_step()
-            else:
+            if next_feedback is not None and self._power_advanced(feedback, next_feedback):
                 feedback = next_feedback
+                continue
+            check = await self._check_locator("power")
+            if next_feedback is None and check.verdict == "wait":
+                if await self._recover_power_menu(form, "post_key", feedback):
+                    return
+            feedback = await self._recover_power_step(check)
         if feedback["level"] != "Pro":
             raise GptProAskError("locator_unresolved", "ChatGPT Power did not reach Pro")
         await self._act_on_pro_control("power", "Escape", feedback)
-        state = await self._wait_for_pro_state(self._has_selected_pro)
-        if not self._has_selected_pro(state):
-            await self._judge_closed_picker_label(state)
-        self._settle_rediscovered("picker", "success")
-        self._settle_rediscovered("power", "success")
 
     async def _attach_files(self) -> None:
         self._ensure_deadline()

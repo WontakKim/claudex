@@ -85,6 +85,7 @@ const draw = () => {
   if (config.statusFormat === 'level') feedback.textContent = levels[level];
   if (config.statusFormat === 'parentheses') feedback.textContent = `${levels[level]} (${ordinal})`;
   if (config.statusFormat === 'fraction') feedback.textContent = `${levels[level]}, ${level+1}/${levels.length}`;
+  if (config.statusFormat === 'notice') feedback.textContent = `Power: ${levels[level]} — level ${ordinal}. Higher usage applies`;
 };
 // A model badge before the level gives the closed picker a label such as '6 Pro'.
 if (config.modelBadge) {
@@ -141,6 +142,63 @@ upgrade.textContent = 'Upgrade';
 upgrade.onclick = () => actions.push(['upgrade']);
 menu.append(upgrade);
 if (config.problem === 'button-owner') upgrade.append(feedback);
+if (config.choices) {
+  feedback.remove();
+  const group = document.createElement('div');
+  group.setAttribute('role', 'radiogroup');
+  group.setAttribute('aria-label', 'Thinking effort');
+  group.innerHTML = `<button type="button" role="radio" aria-checked="true">Medium</button>
+                     <button type="button" role="radio" aria-checked="false">Pro</button>`;
+  const [medium, pro] = group.children;
+  group.onclick = event => {
+    actions.push(['choice', event.target.innerText]);
+    if (event.target !== pro || config.stalledChoice) return;
+    setTimeout(() => {
+      level = levels.indexOf('Pro');
+      medium.setAttribute('aria-checked', 'false');
+      pro.setAttribute('aria-checked', 'true');
+      draw();
+    }, 150);
+  };
+  power.replaceWith(group);
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    const action = ['escape', event.target.innerText];
+    if (event.target.matches('[role=radio]')) action.push(event.target.getAttribute('aria-checked'));
+    actions.push(action);
+  }, true);
+  if (config.choices !== 'direct') {
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.id = 'effort';
+    trigger.textContent = 'Power';
+    trigger.setAttribute('role', 'menuitem');
+    trigger.setAttribute('aria-label', 'Power');
+    trigger.setAttribute('aria-haspopup', 'menu');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', 'child');
+    group.replaceWith(trigger);
+    const child = document.createElement('div');
+    child.id = 'child';
+    child.hidden = true;
+    child.setAttribute('role', 'menu');
+    child.setAttribute('aria-labelledby', trigger.id);
+    child.append(group);
+    document.body.append(child);
+    trigger.onclick = () => {
+      actions.push(['submenu']);
+      trigger.setAttribute('aria-expanded', 'true');
+      setTimeout(() => { child.hidden = false; }, 150);
+    };
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || child.hidden) return;
+      child.hidden = true;
+      trigger.setAttribute('aria-expanded', 'false');
+      if (config.choices === 'disabled-parent') trigger.disabled = true;
+      if (config.choices !== 'both') event.stopImmediatePropagation();
+    });
+  }
+}
 window.changeProof = () => {
   if (config.boundary === 'rebadged') picker().querySelector('.badge').textContent = '7';
   else if (config.boundary !== 'unreadable') {
@@ -158,12 +216,16 @@ document.addEventListener('click', event => {
 });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !menu.hidden) {
-    menu.hidden = true;
+    menu.hidden = !config.visibleAfterClose;
     picker().setAttribute('aria-expanded', 'false');
     picker().removeAttribute('aria-controls');
     if (config.revertOnClose) level = 1;
     draw();
     drawCaption();
+    if (config.delayedProof) {
+      picker().querySelector('.level').textContent = 'Loading';
+      setTimeout(draw, 150);
+    }
     if (config.replaceForm === 'close') replaceForm();
   }
   if (event.key !== 'Escape' && event.target.closest('[aria-label=Power]')) {
@@ -175,6 +237,13 @@ document.addEventListener('keydown', event => {
     actions.push(['key', levels[level]]);
     if (config.stalledKey || (config.stallAfter != null && keyCount > config.stallAfter)) return;
     level = Math.min(level + 1, levels.length - 1);
+    if (keyCount === config.noticeOnKey) {
+      config.statusFormat = 'notice';
+      if (config.dropMarker) power.removeAttribute('data-reasoning-slider');
+      if (config.progress === 'stalled') level--;
+      if (config.progress === 'jump') level++;
+      if (config.progress === 'range') levels.splice(-1, 1);
+    }
     draw();
     if (config.replaceForm === 'key') replaceForm();
     if (config.ambiguousOnKey === keyCount) power.after(power.cloneNode(true));
@@ -204,7 +273,8 @@ document.addEventListener('submit', event => {
 
 async def _run_ask(
     tmp_path: Path, config: dict, *, conversation_id=None, expect_failure=False,
-    healer=None, attachment=False, book=None, signed_in=True, errors=None,
+    healer=None, attachment=False, book=None, signed_in=True, errors=None, timeout_seconds=35,
+    during_advice=None,
 ):
     async with async_playwright() as playwright:
         executable = Path(playwright.chromium.executable_path)
@@ -227,11 +297,12 @@ async def _run_ask(
                     'domain': '.chatgpt.com', 'path': '/', 'secure': True, 'httpOnly': True,
                 }])
             await page.route('**/*', lambda route: route.fulfill(
-                content_type='text/html', body=_PAGE.replace('CONFIG', json.dumps(config)),
+                content_type='text/html; charset=utf-8', body=_PAGE.replace('CONFIG', json.dumps(config)),
             ))
             book = book or locators.LocatorBook(tmp_path / 'locators.json', healer=healer)
+            initial_pending = book.pending.copy()
             execution = ask._AskExecution(
-                page, 'Synthetic prompt', None, timeout_seconds=35, conversation_id=conversation_id,
+                page, 'Synthetic prompt', None, timeout_seconds=timeout_seconds, conversation_id=conversation_id,
                 locator_book=book, attachment_paths=('synthetic.txt',) if attachment else (),
             )
             execution._monitor_completion = AsyncMock(return_value='synthetic response')
@@ -264,6 +335,13 @@ async def _run_ask(
                 healer.after_hint = lambda: page.evaluate(
                     "document.querySelector('[aria-label=Power]').setAttribute('aria-disabled', 'true')"
                 )
+            if during_advice:
+                async def advise(*args, **kwargs):
+                    await during_advice(page, book)
+                    return healer.complete.return_value
+
+                healer.complete.side_effect = advise
+
             async def attach_files(*args, on_settlement, **kwargs):
                 await page.evaluate("actions.push(['attach', levels[level]])")
                 on_settlement(ask.attachments.AttachmentObservation(
@@ -277,12 +355,13 @@ async def _run_ask(
                     with pytest.raises(ask.GptProAskError) as error:
                         await execution.run()
                     expected = (
-                        'session_expired' if not signed_in
+                        expect_failure if isinstance(expect_failure, str)
+                        else 'session_expired' if not signed_in
                         else 'submit_failed' if config.get('boundary') else 'locator_unresolved'
                     )
                     assert error.value.failure == expected
                     assert execution.evidence.submission == 'not_attempted'
-                    assert not book.pending
+                    assert book.pending == initial_pending
                     if errors is not None:
                         errors.append(str(error.value))
                 else:
@@ -530,6 +609,244 @@ def test_power_failure_logs_the_rejection_and_locator_decision_without_page_text
     assert status not in caplog.text
     assert 'synthetic-private-notice' not in caplog.text
     assert 'Synthetic prompt' not in caplog.text
+
+
+_NOTICE_ADVICE = '{"action":"interpret_state","level_index":1,"position_index":3,"total_index":5}'
+
+
+def test_changed_power_notice_is_grounded_before_attachments_and_input(tmp_path):
+    healer = AsyncMock()
+    healer.complete.return_value = _NOTICE_ADVICE
+    actions = asyncio.run(_run_ask(tmp_path, {'statusFormat': 'notice'}, healer=healer, attachment=True))
+    healer.complete.assert_awaited_once()
+    assert json.loads(healer.complete.await_args.args[1]) == {
+        'goal': 'Pro', 'reason': 'status_format', 'previous_action': None,
+        'snapshot': {
+            'kind': 'slider', 'nested': False, 'min': 0, 'max': 4, 'position': 1,
+            'tokens': ['power', 'Medium', 'level', '2', 'of', '5', 'usage'],
+        },
+    }
+    assert actions[:5] == [
+        ['open', 'Medium'], ['key', 'Medium'], ['key', 'High'], ['key', 'Extra High'], ['attach', 'Pro'],
+    ]
+    assert actions[5:-1] and all(action == ['input', 'Pro'] for action in actions[5:-1])
+    assert actions[-1] == ['send', 'Pro']
+    assert not (tmp_path / 'locators.json').exists()
+
+
+@pytest.mark.parametrize('gate', ['backoff', 'pending', 'picker-backoff', 'picker-pending', 'deadline', 'no-healer'])
+def test_changed_notice_cannot_bypass_power_recovery_gates(tmp_path, gate):
+    healer = AsyncMock()
+    healer.complete.return_value = _NOTICE_ADVICE
+    book = locators.LocatorBook(tmp_path / 'locators.json', healer=None if gate == 'no-healer' else healer)
+    if gate.endswith(('pending', 'backoff')):
+        target = 'picker' if gate.startswith('picker-') else 'power'
+        book.pending['en', target] = locators.RediscoveredLocator('[role=menuitem]', 'other', 'en')
+        if gate.endswith('backoff'):
+            book.record_failure('en', target, 'unverified', 'other')
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'statusFormat': 'notice'}, book=book, expect_failure=True, attachment=True,
+        timeout_seconds=locators.MINIMUM_REDISCOVERY_SECONDS if gate == 'deadline' else 35,
+    ))
+    assert actions == [['open', 'Medium']]
+    healer.complete.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('change', 'failure'), [
+    ('form', 'locator_unresolved'), ('status', 'locator_unresolved'), ('backoff', 'locator_unresolved'),
+    ('signout', 'session_expired'), ('challenge', 'challenge'), ('modal', 'locator_unresolved'),
+])
+def test_changed_notice_advice_is_rechecked_before_any_action(tmp_path, change, failure):
+    async def invalidate(page, book):
+        await page.evaluate("""() => {
+          for (const type of ['click', 'keydown']) {
+            document.addEventListener(type, () => actions.push([type]), true);
+          }
+        }""")
+        if change == 'signout':
+            await page.context.clear_cookies()
+        elif change == 'backoff':
+            book.pending['en', 'power'] = locators.RediscoveredLocator('div', 'other', 'en')
+            book.record_failure('en', 'power', 'unverified', 'other')
+        else:
+            await page.evaluate({
+                'form': 'replaceForm()',
+                'status': 'level = 2; draw()',
+                'challenge': 'document.title = "Verifying synthetic-private-account"',
+                'modal': 'document.body.insertAdjacentHTML("beforeend", "<div role=dialog>Upgrade</div>")',
+            }[change])
+
+    healer = AsyncMock()
+    healer.complete.return_value = _NOTICE_ADVICE
+    errors = []
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'statusFormat': 'notice'}, healer=healer, expect_failure=failure, attachment=True,
+        during_advice=invalidate, errors=errors,
+    ))
+    healer.complete.assert_awaited_once()
+    assert actions == [['open', 'Medium']]
+    assert 'synthetic-private-account' not in errors[0]
+
+
+def test_power_choices_wait_for_checked_pro_before_dismissal(tmp_path):
+    healer = AsyncMock()
+    healer.complete.return_value = '{"action":"select_pro"}'
+    actions = asyncio.run(_run_ask(tmp_path, {'choices': 'direct'}, healer=healer))
+    healer.complete.assert_awaited_once()
+    assert json.loads(healer.complete.await_args.args[1])['snapshot'] == {
+        'kind': 'choices', 'nested': False, 'levels': ['Medium', 'Pro'], 'selected': 'Medium',
+    }
+    assert actions[:3] == [['open', 'Medium'], ['choice', 'Pro'], ['escape', 'Pro', 'true']]
+    assert actions[3:-1] and all(action == ['input', 'Pro'] for action in actions[3:-1])
+    assert actions[-1] == ['send', 'Pro']
+
+
+@pytest.mark.parametrize('collapse', ['child', 'both', 'disabled-parent'])
+def test_nested_power_menu_only_closes_a_verified_parent(tmp_path, collapse):
+    healer = AsyncMock()
+    healer.complete.side_effect = ['{"action":"open_submenu"}', '{"action":"select_pro"}']
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'choices': collapse}, healer=healer, expect_failure=collapse == 'disabled-parent',
+    ))
+    assert [json.loads(call.args[1])['snapshot'] for call in healer.complete.await_args_list] == [
+        {'kind': 'submenu', 'nested': False},
+        {'kind': 'choices', 'nested': True, 'levels': ['Medium', 'Pro'], 'selected': 'Medium'},
+    ]
+    expected = [['open', 'Medium'], ['submenu'], ['choice', 'Pro'], ['escape', 'Pro', 'true']]
+    if collapse == 'disabled-parent':
+        assert actions == expected
+        return
+    if collapse == 'child':
+        expected.append(['escape', 'Power'])
+    assert actions[:len(expected)] == expected
+    assert actions[len(expected):-1] and all(action == ['input', 'Pro'] for action in actions[len(expected):-1])
+    assert actions[-1] == ['send', 'Pro']
+
+
+@pytest.mark.parametrize('config', [
+    {'stalledChoice': True, 'pickerAlwaysShowsPro': True}, {'visibleAfterClose': True},
+    {'revertOnClose': True}, {'replaceForm': 'close'}, {'beforeInput': True}, {'boundary': 'changed'},
+])
+def test_power_choices_never_replace_independent_proof(tmp_path, config):
+    healer = AsyncMock()
+    healer.complete.return_value = '{"action":"select_pro"}'
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'choices': 'direct', **config}, healer=healer, expect_failure=True,
+        attachment=not ('beforeInput' in config or 'boundary' in config),
+    ))
+    healer.complete.assert_awaited_once()
+    expected = [['open', 'Medium'], ['choice', 'Pro']]
+    if not config.get('stalledChoice'):
+        expected.append(['escape', 'Pro', 'true'])
+    if 'boundary' in config:
+        assert actions[:3] == expected
+        assert actions[3:] and all(action == ['input', 'Pro'] for action in actions[3:])
+    else:
+        assert actions == expected
+
+
+@pytest.mark.parametrize('proof', ['delayed', 'label', 'rejected'])
+def test_recovered_menu_needs_closed_picker_proof_to_save_picker(tmp_path, proof, caplog):
+    healer = AsyncMock()
+    replies = ['{"status":"selected","candidate":0}', _NOTICE_ADVICE]
+    if proof != 'delayed':
+        replies.append('{"shows_level":"yes"}' if proof == 'label' else '{"shows_level":"uncertain"}')
+    healer.complete.side_effect = replies
+    config = {
+        'drift': 'picker', 'level': 4, 'statusFormat': 'notice',
+        'delayedProof': proof == 'delayed', 'modelBadge': None if proof == 'delayed' else '6',
+    }
+    actions = asyncio.run(_run_ask(tmp_path, config, healer=healer, expect_failure=proof == 'rejected'))
+    assert healer.complete.await_count == len(replies)
+    book = locators.LocatorBook(tmp_path / 'locators.json')
+    assert book.selector_for('en', 'power') == locators.SEED_SELECTORS['power']
+    if proof == 'rejected':
+        assert actions == [['open', 'Pro']]
+        assert book.selector_for('en', 'picker') == locators.SEED_SELECTORS['picker']
+    else:
+        assert actions[-1] == ['send', 'Pro']
+        assert book.selector_for('en', 'picker') != locators.SEED_SELECTORS['picker']
+        assert 'Power unavailable' not in caplog.text
+
+
+def test_challenge_during_recovered_picker_judgment_blocks_attachments(tmp_path):
+    healer = AsyncMock()
+
+    async def challenge_during_judgment(page, book):
+        if healer.complete.await_count == 2:
+            await page.evaluate('document.title = "Verifying"')
+            healer.complete.return_value = '{"shows_level":"yes"}'
+
+    healer.complete.return_value = _NOTICE_ADVICE
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'level': 4, 'statusFormat': 'notice', 'modelBadge': '6'}, healer=healer,
+        during_advice=challenge_during_judgment, expect_failure='challenge', attachment=True,
+    ))
+    assert actions == [['open', 'Pro']]
+    assert healer.complete.await_count == 2
+
+
+@pytest.mark.parametrize('notice_on_key', [1, 3])
+def test_post_key_notice_continues_from_the_verified_position(tmp_path, notice_on_key):
+    healer = AsyncMock()
+    healer.complete.return_value = _NOTICE_ADVICE
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'noticeOnKey': notice_on_key, 'delayedProof': True}, healer=healer,
+    ))
+    healer.complete.assert_awaited_once()
+    prompt = json.loads(healer.complete.await_args.args[1])
+    assert prompt['reason'] == 'post_key' and prompt['previous_action'] == 'advance'
+    assert prompt['snapshot']['position'] == 1 + notice_on_key
+    assert actions[:4] == [
+        ['open', 'Medium'], ['key', 'Medium'], ['key', 'High'], ['key', 'Extra High'],
+    ]
+    assert actions[4:-1] and all(action == ['input', 'Pro'] for action in actions[4:-1])
+    assert actions[-1] == ['send', 'Pro']
+
+
+@pytest.mark.parametrize('change', [
+    {'progress': 'stalled'}, {'progress': 'jump'}, {'progress': 'range'},
+    {'replaceForm': 'key'}, {'drift': 'power'},
+])
+def test_post_key_notice_does_not_excuse_lost_proof(tmp_path, change):
+    healer = AsyncMock()
+    healer.complete.side_effect = ['{"status":"selected","candidate":0}', _NOTICE_ADVICE]
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'noticeOnKey': 1, **change}, healer=healer, expect_failure=True, attachment=True,
+    ))
+    assert actions == [['open', 'Medium'], ['key', 'Medium']]
+    if change.get('drift'):
+        healer.complete.assert_awaited_once()
+        book = locators.LocatorBook(tmp_path / 'locators.json')
+        assert book.refusal('en', 'power') is not None
+        assert book.selector_for('en', 'power') == locators.SEED_SELECTORS['power']
+    else:
+        healer.complete.assert_not_awaited()
+
+
+def test_post_key_recovery_cannot_prove_a_vanished_builtin_selector(tmp_path):
+    healer = AsyncMock()
+    healer.complete.return_value = _NOTICE_ADVICE
+    book = locators.LocatorBook(tmp_path / 'locators.json', healer=healer)
+    recorded = '[role="menuitem"][data-old-power]'
+    book.record_success('en', 'power', recorded)
+    actions = asyncio.run(_run_ask(tmp_path, {'noticeOnKey': 1, 'dropMarker': True}, book=book))
+    healer.complete.assert_awaited_once()
+    assert actions[-1] == ['send', 'Pro']
+    assert book.selector_for('en', 'power') == recorded
+    assert not book.pending
+
+
+@pytest.mark.parametrize('reply', ['{"action":"decline"}', '{"action":"select_pro","target":"synthetic-private"}'])
+def test_refused_or_invalid_menu_advice_stops_before_attachment(tmp_path, caplog, reply):
+    healer = AsyncMock()
+    healer.complete.return_value = reply
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'choices': 'direct'}, healer=healer, attachment=True, expect_failure=True,
+    ))
+    healer.complete.assert_awaited_once()
+    assert actions == [['open', 'Medium']]
+    assert 'synthetic-private' not in caplog.text and 'Synthetic prompt' not in caplog.text
 
 
 def test_an_unfamiliar_intermediate_level_with_a_verified_ordinal_can_advance(tmp_path):
