@@ -242,6 +242,19 @@ def test_composer_selector_targets_the_contenteditable_composer() -> None:
     assert matches[0].attributes["role"] == "textbox"
 
 
+def test_thread_composer_selectors_exclude_an_unrelated_form_with_the_same_controls() -> None:
+    submit, stop = _send_button(), _stop_button()
+    composer = _composer_form(submit, stop, _start_voice_button())
+    composer.attributes = {"data-thread-find-composer": "", "data-composer-placement": ""}
+    other = _composer_form(_send_button(), _stop_button())
+    other.attributes = {}
+    dom = _Element("main", None, other, composer)
+
+    assert _select(dom, selectors.COMPOSER_SELECTOR) == [composer.children[1]]
+    assert _select(dom, selectors.SEND_BUTTON_SELECTOR) == [submit]
+    assert _select(dom, selectors.STOP_BUTTON_SELECTOR) == [stop]
+
+
 def test_send_button_selector_targets_the_composer_form_submit_button() -> None:
     submit = _send_button()
     dom = _Element(

@@ -45,6 +45,13 @@ const menu = document.getElementById('menu');
 const feedback = document.getElementById('feedback');
 const power = menu.querySelector('[aria-label=Power]');
 const slider = power.querySelector('[role=slider]');
+if (config.threadComposer) {
+  const form = picker().form;
+  form.removeAttribute('data-chatgpt-composer');
+  form.setAttribute('data-thread-find-composer', '');
+  form.setAttribute('data-composer-placement', '');
+  form.insertAdjacentHTML('beforebegin', '<form><textarea class="other-editor"></textarea></form>');
+}
 if (['picker', 'both'].includes(config.drift)) {
   picker().removeAttribute('data-composer-navigation-target');
   picker().className = 'synthetic-account-identifier';
@@ -81,8 +88,12 @@ const draw = () => {
 };
 // A model badge before the level gives the closed picker a label such as '6 Pro'.
 if (config.modelBadge) {
-  picker().querySelector('.level').before(Object.assign(
-    document.createElement('span'), {className: 'badge', textContent: config.modelBadge}), ' ');
+  const badge = Object.assign(document.createElement('span'), {className: 'badge', textContent: config.modelBadge});
+  if (config.markedModel) {
+    badge.setAttribute('data-model-selection-label', '');
+    picker().setAttribute('data-selected-reasoning-effort', config.effort ?? 'ultra');
+  }
+  picker().querySelector('.level').before(badge, ' ');
 }
 draw();
 drawCaption();
@@ -333,6 +344,28 @@ class _LabelHealer:
         return json.dumps({'shows_level': self.shows_level})
 
 
+def test_separate_pro_effort_next_to_a_marked_model_needs_no_label_judgment(tmp_path):
+    healer = _LabelHealer('uncertain')
+    config = {'threadComposer': True, 'level': 4, 'modelBadge': '6.3 Astra', 'markedModel': True}
+    actions = asyncio.run(_run_ask(tmp_path, config, healer=healer))
+    assert actions[0] == ['open', 'Pro']
+    assert actions[1:-1] and all(action == ['input', 'Pro'] for action in actions[1:-1])
+    assert actions[-1] == ['send', 'Pro']
+    assert healer.calls == []
+
+
+@pytest.mark.parametrize('conflict', [
+    {'modelBadge': '6.3 Astra Pro', 'revertOnClose': True},
+    {'modelBadge': '6.3 Astra', 'effort': 'medium'},
+])
+def test_marked_model_cannot_override_conflicting_effort(tmp_path, conflict):
+    healer = _LabelHealer('yes')
+    config = {'level': 4, 'markedModel': True, **conflict}
+    actions = asyncio.run(_run_ask(tmp_path, config, healer=healer, expect_failure=True))
+    assert actions == [['open', 'Pro']]
+    assert healer.calls == []
+
+
 def test_an_unrecognized_picker_label_is_judged_once_and_reused(tmp_path):
     healer = _LabelHealer()
     book = locators.LocatorBook(tmp_path / 'locators.json', healer=healer)
@@ -451,6 +484,52 @@ def test_unverified_power_feedback_never_receives_a_key_or_prompt(tmp_path, conf
     ))
     assert actions == [['open', 'Medium']]
     assert healer.calls == []
+
+
+def test_thread_composer_takes_priority_over_a_saved_selector_for_an_unrelated_editor(tmp_path):
+    book = locators.LocatorBook(tmp_path / 'locators.json')
+    book.record_success('en', 'composer', 'form textarea.other-editor')
+    actions = asyncio.run(_run_ask(tmp_path, {'threadComposer': True, 'level': 4}, book=book))
+    assert actions[0] == ['open', 'Pro']
+    assert actions[-1] == ['send', 'Pro']
+
+
+@pytest.mark.parametrize('thread_composer', [False, True])
+def test_pro_with_a_usage_notice_is_verified_without_changing_the_level(tmp_path, thread_composer):
+    config = {
+        'threadComposer': thread_composer,
+        'levels': ['Instant', 'Low', 'Medium', 'High', 'Extra High', 'Pro'], 'level': 5,
+        'statusText': 'Pro, 6 of 6. Consumes usage faster',
+    }
+    actions = asyncio.run(_run_ask(tmp_path, config))
+    assert actions[0] == ['open', 'Pro']
+    assert actions[1:-1] and all(action == ['input', 'Pro'] for action in actions[1:-1])
+    assert actions[-1] == ['send', 'Pro']
+
+
+@pytest.mark.parametrize(('status', 'reason'), [
+    ('Pro, 6 of 6. synthetic-private-notice', 'status_format'),
+    ('Pro, 5 of 6.', 'status_range'),
+    ('Pro, 5 of 6. Consumes usage faster', 'status_range'),
+])
+def test_power_failure_logs_the_rejection_and_locator_decision_without_page_text(tmp_path, caplog, status, reason):
+    config = {
+        'levels': ['Instant', 'Low', 'Medium', 'High', 'Extra High', 'Pro'], 'level': 5,
+        'statusText': status,
+    }
+    errors = []
+    actions = asyncio.run(_run_ask(tmp_path, config, expect_failure=True, errors=errors))
+    assert actions == [['open', 'Pro']]
+    assert errors == ['the ChatGPT Power control is unavailable']
+    messages = [record.getMessage() for record in caplog.records
+                if record.name == ask.__name__ and 'Power unavailable' in record.getMessage()]
+    assert len(messages) == 1
+    for detail in (f'reason={reason}', 'linked_menu=True', 'matched=1', 'eligible=0',
+                   'candidates=0', 'verdict=wait', 'rediscovery=skipped'):
+        assert detail in messages[0]
+    assert status not in caplog.text
+    assert 'synthetic-private-notice' not in caplog.text
+    assert 'Synthetic prompt' not in caplog.text
 
 
 def test_an_unfamiliar_intermediate_level_with_a_verified_ordinal_can_advance(tmp_path):

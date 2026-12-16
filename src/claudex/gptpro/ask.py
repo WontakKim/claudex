@@ -71,7 +71,7 @@ def _pro_control_probe(result: str) -> str:
 
 PRO_STATE_JS = _pro_control_probe(
     "{picker: !!ui.picker, expanded: ui.expanded, linkedMenu: !!ui.menu, "
-    "level: ui.pickerLevel, label: ui.pickerLabel, feedback: ui.feedback}"
+    "level: ui.pickerLevel, label: ui.pickerLabel, feedback: ui.feedback, powerIssue: ui.powerIssue}"
 )
 PRO_PICKER_HANDLE_JS = _pro_control_probe("ui.expanded ? null : ui.picker")
 PRO_POWER_HANDLE_JS = _pro_control_probe(
@@ -1166,8 +1166,7 @@ class _AskExecution:
         if not self._has_selected_pro(await self._pro_state()):
             raise GptProAskError("locator_unresolved", "the ChatGPT composer did not retain Pro")
 
-    async def _rediscover_pro_control(self, target: Literal["picker", "power"]) -> bool:
-        check = await self._check_locator(target)
+    async def _rediscover_pro_control(self, target: Literal["picker", "power"], check: LocatorCheck) -> bool:
         if check.verdict != "fault" or check.candidates != 1:
             return False
         await self._rediscover(target, check, _monotonic() + PRO_CONTROL_RECOVERY_SECONDS)
@@ -1199,21 +1198,34 @@ class _AskExecution:
         # The Power status in the open menu establishes Pro. A closed picker shows a level
         # without naming its control, so its label only confirms that Pro stays selected.
         state = await self._wait_for_pro_state(lambda state: state.get("picker") is True)
-        if not state.get("picker") and await self._rediscover_pro_control("picker"):
-            state = await self._pro_state()
+        if not state.get("picker"):
+            check = await self._check_locator("picker")
+            if await self._rediscover_pro_control("picker", check):
+                state = await self._pro_state()
         if not state.get("picker"):
             self._settle_rediscovered("picker", "failure", "the model picker could not be verified")
             raise GptProAskError("locator_unresolved", "the ChatGPT model picker is unavailable")
         if not state.get("expanded"):
             await self._act_on_pro_control("picker")
         feedback = await self._wait_for_pro_feedback()
-        if feedback is None and await self._rediscover_pro_control("power"):
-            feedback = await self._wait_for_pro_feedback()
         if feedback is None:
-            if not (await self._pro_state()).get("linkedMenu"):
-                self._settle_rediscovered("picker", "failure", "the model picker did not open its linked menu")
-            self._settle_rediscovered("power", "failure", "the Power control did not provide feedback")
-            raise GptProAskError("locator_unresolved", "the ChatGPT Power control is unavailable")
+            check = await self._check_locator("power")
+            rediscovered = await self._rediscover_pro_control("power", check)
+            if rediscovered:
+                feedback = await self._wait_for_pro_feedback()
+            if feedback is None:
+                state = await self._pro_state()
+                logger.warning(
+                    "ChatGPT Power unavailable: reason=%s expanded=%s linked_menu=%s "
+                    "verdict=%s matched=%d eligible=%d candidates=%d rediscovery=%s",
+                    state.get("powerIssue") or "feedback_unavailable", state.get("expanded"),
+                    state.get("linkedMenu"), check.verdict, check.matched, check.eligible,
+                    check.candidates, "rechecked" if rediscovered else "skipped",
+                )
+                if not state.get("linkedMenu"):
+                    self._settle_rediscovered("picker", "failure", "the model picker did not open its linked menu")
+                self._settle_rediscovered("power", "failure", "the Power control did not provide feedback")
+                raise GptProAskError("locator_unresolved", "the ChatGPT Power control is unavailable")
         for _ in range(MAX_POWER_STEPS):
             if feedback["level"] == "Pro":
                 break

@@ -362,7 +362,8 @@ The supported display is English. The gateway recognizes the picker by its
 accessible name `Select ChatGPT model` or by a **Thinking effort** caption.
 Power must advertise `ArrowRight`; `ArrowLeft` is optional. The gateway checks
 statuses such as `Pro, 4 of 5`, `Pro (4 of 5)` or `Pro, 4/5` against the slider's
-position and range. Without a status link, the gateway can use the menu's sole
+position and range. The notice in `Pro, 6 of 6. Consumes usage faster` does not
+change those checks. Without a status link, the gateway can use the menu's sole
 status if it is visible and names a recognized effort. It rejects a status
 inside another menu item, button or link, or one that another element in the
 menu references via `aria-describedby`. If the status is absent or shows just
@@ -370,9 +371,14 @@ the level, the slider itself must explicitly name a recognized effort. These
 checks run locally. Ambiguous, conflicting or unreadable feedback stops the ask
 with `locator_unresolved` before attachments or prompt entry.
 
-After the menu closes, the picker must still show Pro. The gateway recognizes
-`Pro` alone or under that caption on its own. For any other label that contains
-`Pro`, such as `6 Pro`, it asks the model used for
+After the menu closes, the picker must still show Pro. When ChatGPT marks the
+model name separately, the gateway checks that the adjacent effort reads `Pro`
+and the picker's selected effort is `ultra`. If these disagree, the ask stops
+without sending the label to a model.
+
+For pickers without a separate model marker, the gateway recognizes `Pro` alone
+or under the **Thinking effort** caption. For other labels containing `Pro`,
+such as `6 Pro`, it asks the model used for
 [locator rediscovery](#locator-recovery) whether the label states Pro as the
 selected effort level. The level name and the picker's label are the only page
 content in that request, which goes to whichever provider serves that model. It
