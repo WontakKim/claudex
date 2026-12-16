@@ -879,3 +879,23 @@ def test_account_use_show_warns_about_an_unregistered_configured_account(
     captured = capsys.readouterr()
     assert orphan_id in captured.out
     assert "not in the local registry" in captured.err
+
+
+def test_account_use_reports_a_missing_pin_and_its_removal_with_balanced_routing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _stub_probe(monkeypatch, admin_client.ProbeOutcome.NO_LISTENER)
+    monkeypatch.setenv("CLAUDEX_CLAUDE_ACCOUNT_ROUTING", '{"mode": "balanced"}')
+    orphan_id = str(uuid.uuid4())
+    accounts.update_settings_file(_settings_path(), {"claude_account.id": orphan_id})
+
+    assert accounts._account_main(["use"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.startswith(f"account use: {orphan_id}")
+    assert "not in the local registry" in captured.err
+    assert "requests will fail" not in captured.err
+
+    assert accounts._account_main(["use", "off"]) == 0
+    output = capsys.readouterr().out
+    assert output.startswith("account use: off")
+    assert "forwards client credentials" not in output
