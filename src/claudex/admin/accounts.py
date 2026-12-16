@@ -60,7 +60,7 @@ def _active_balanced_runtime(request: Request) -> ClaudeBalancedRuntime | None:
 
 
 def _usage_window_state(age_seconds: float) -> str:
-    """Per-window freshness label for the balanced-mode usage read (Step 4)."""
+    """Per-window freshness label for the balanced-mode usage read."""
     if age_seconds <= _USAGE_WINDOW_FRESH_MAX_AGE_SECONDS:
         return "fresh"
     if age_seconds <= _USAGE_WINDOW_AGING_MAX_AGE_SECONDS:
@@ -74,7 +74,7 @@ _USAGE_FRESHNESS_BINDING_WINDOWS = ("session", "weekly")
 def _compute_usage_freshness(
     ready_ids: list[str], cache: ClaudeAccountUsageCache, *, persistence_degraded: bool
 ) -> tuple[str, dict[str, Any]]:
-    """Step 6's aggregate `usage_freshness` plus per-account diagnostics.
+    """Aggregate `usage_freshness` plus per-account diagnostics.
 
     `"fresh"`: every ready account has BOTH binding windows
     (`_USAGE_FRESHNESS_BINDING_WINDOWS`) present, each at most 5 minutes
@@ -414,15 +414,15 @@ async def _handle_admin_claude_account_cooldown_delete(request: Request) -> Resp
 async def _handle_admin_claude_account_delete(request: Request) -> Response:
     """Remove a registered account (dashboard analog of `account remove`).
 
-    Refuses while the account is the serving pin — silently unpinning here
-    would flip passthrough back to client credentials as a side effect.
-    The registry mutation itself is crash-safe under registry.lock
-    (tombstone protocol); afterwards the daemon-memory remnants (cached
-    auth manager, cooldown) are dropped, and — while balanced routing is
-    active (T-12, design v2 §5.7) — the router's own removal matrix runs and
-    every durable row (pins, cooldowns, usage observations, capability
-    evidence) for the removed incarnation is deleted, awaited before this
-    responds.
+    Refuse to remove the pinned account, even in balanced mode. Clearing
+    the pin restores client credentials for passthrough outside balanced
+    mode; balanced routing still uses the pool.
+
+    The registry mutation is crash-safe under registry.lock (tombstone
+    protocol). The daemon then drops the cached auth manager and cooldown.
+    With balanced routing active, the router also handles affected pins and
+    migrations. This handler waits for any pending deletion of the removed
+    incarnation's pins, cooldowns, usage observations and capability evidence.
     """
     denied = _admin_guard(request)
     if denied is not None:

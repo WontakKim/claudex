@@ -43,12 +43,15 @@ the shortcut only fires while the board itself is focused, so typing in any
 field cannot trigger it.
 
 The chooser lists the providers the dashboard currently shows. Switching
-providers clears the search and refocuses it. Catalog suggestions appear as
-you type; a model ID no catalog suggests — including differently-cased IDs
-with extra colons — can still be entered verbatim and committed with Enter,
-in every catalog state (loading, failed, or not configured). The chooser
-closes on Escape, the **Close** button, an outside click, or leaving the Router
-tab. The chooser opens right-aligned above the add button with an 8px gap
+providers clears the search and refocuses it. Enter adds the highlighted
+option, initially the first matching catalog suggestion. If your ID isn't an
+exact match, click **Manual entry** or use the arrow keys to highlight it and
+press Enter. This preserves case and extra colons but trims surrounding
+whitespace. Manual entry also works while the catalog is loading, after a
+failure, or without a catalog.
+
+The chooser closes on Escape, the **Close** button, an outside click, or leaving
+the Router tab. It opens right-aligned above the add button with an 8px gap
 between its bottom edge and the button's top edge, clamped inside the visible
 canvas and viewport; the footer hint's own bottom padding is a separate 8px.
 
@@ -221,11 +224,18 @@ operation finishes and the setting is unlocked.
   browser and accepts the pasted code. If the login matches an already
   registered identity, the dialog asks before it replaces the stored
   credentials.
-- **Set serving pin** and **Clear serving pin** set and clear the serving
-  account. **Serving pin set** identifies the selected account. These controls
-  are read-only while `CLAUDEX_CLAUDE_ACCOUNT_ID` is set.
-- **Remove** needs a second click to confirm and is disabled for the serving
-  account. Clear the serving account first.
+- **Serving pin set** marks the pinned account. On ready accounts,
+  **Set serving pin** and **Clear serving pin** are read-only while
+  `CLAUDEX_CLAUDE_ACCOUNT_ID` is set. To unlock the pin, unset the variable
+  in the gateway environment and restart the gateway. Clearing the pin restores
+  client credentials for passthrough except in balanced mode, which still uses
+  the pool and can still select the account.
+- **Remove** requires a second click to confirm. It is disabled for the pinned
+  account, even in balanced mode. Clear the pin first. If the account needs a
+  new login, **Sign in again** replaces **Clear serving pin**. To clear an
+  unlocked pin without signing in, run `claudex-gateway account use off` or
+  send a guarded `DELETE /admin/providers/claude/pool/serving`, then reload
+  the dashboard.
 - While balanced routing is active, a pool usage freshness badge and a
   **Refresh usage** button appear. The button queues a rate-limited usage poll
   instead of fetching inline.
@@ -249,9 +259,9 @@ The panel uses these guarded admin API operations:
   `POST /admin/providers/claude/login/code` and
   `POST /admin/providers/claude/login/replace`, drive the browser login.
 
-Only one dashboard login runs at a time, and it cannot run while an
-interactive CLI `account add` holds the same machine-wide login lock. In either case, the
-start request returns `409`.
+Starting a dashboard login returns `409` if a login is already active or
+an interactive CLI `account add` holds the same `~/.claudex/claude-capture.lock`.
+The lock is shared by processes using the same gateway runtime directory.
 
 ## Custom-provider metadata and status
 
@@ -297,11 +307,12 @@ Catalog-capable custom providers use
 `GET /admin/providers/custom/{name}/models`. Catalogs supply suggestions, not a
 model allowlist. A browser transport failure for an optional Kimi or Grok catalog
 shows a **Suggestions unavailable** notice without stopping successful saved
-mapping, settings, and health responses from loading. Enter a model ID manually
-when suggestions are unavailable. The chooser's manual entry remains
-authoritative: a typed model ID can be staged and mapped even when it did not
-come from a catalog.
-Catalog-less Anthropic-compatible providers therefore require manual model
+mapping, settings, and health responses from loading. When suggestions are
+unavailable, type the model ID and press Enter. If suggestions appear but none
+matches your ID exactly, highlight **Manual entry** before pressing Enter to
+stage your ID instead of the first suggestion.
+
+Catalog-less Anthropic-compatible providers require manual model
 IDs; the chooser shows a short notice for them instead of an empty list.
 
 Custom provider names can be arbitrary valid configured names, including names
@@ -310,18 +321,22 @@ behavior, or status semantics.
 
 ## Local dashboard authentication
 
-When `CLAUDEX_LOCAL_TOKEN` is set, the dashboard prompts for it once per page
-load and retains it in an in-memory closure for that page only. It is attached
-as a bearer header to admin requests and is never written to the DOM, a URL,
-`localStorage`, `sessionStorage`, console output, or gateway logs. When the
-local gateway guard rejects an admin request with `401` and
-`error.code: invalid_api_key`, the dashboard prompts once more and retries that
-request once. Cancelling leaves the local token unset; a concurrent stale
-rejection cannot discard a token already corrected by another request.
-Provider authentication failures can also return `401`, but remain provider
-errors: the dashboard reports them without clearing the valid local token,
-asking for it again, or retrying the provider request. Check the failing
-provider's login rather than re-entering `CLAUDEX_LOCAL_TOKEN`.
-This page-only token handling is separate from MCP registration,
-which persists the gateway's configured token in Claude Code's MCP settings as
-described above.
+When `/api/hello` reports that local authentication is required, the dashboard
+prompts for `CLAUDEX_LOCAL_TOKEN`. It keeps the entered token in memory as a
+page-global variable accessible to scripts on that page. It does not save the
+token in browser storage, so reloading prompts again. The dashboard sends the
+token as a bearer header on `/admin/` requests and on `/health` to obtain
+account details.
+
+With local authentication enabled, only an `/admin/` response with `401` and
+`error.code: invalid_api_key` triggers a token retry. The dashboard prompts
+again and retries the request once if you enter a token. Cancelling leaves the
+token unset. If another request has already replaced the rejected token, the
+dashboard retries once with the current token instead of prompting again.
+For a provider `401` without that code, the dashboard keeps the local token
+and does not retry. Check the provider's login instead.
+
+With local authentication enabled, registering the MCP server saves the
+gateway's configured token in Claude Code's MCP settings. The gateway redacts
+matches for that token in the registration command's output and launch errors
+before returning them to the dashboard.
