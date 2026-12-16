@@ -669,16 +669,15 @@ def test_schema_v1_pin_rows_are_quarantined_on_open(tmp_path: Path) -> None:
 def test_quarantine_moves_wal_and_shm_siblings_together(tmp_path: Path) -> None:
     path = tmp_path / "runtime.sqlite3"
     store = ClaudePoolRuntimeStateStore.open_(path, debounce_seconds=5.0)
-    store.upsert_cooldown(**_cooldown_kwargs())  # left pending; do not close (keeps -wal alive)
-    wal_path = path.with_name(path.name + "-wal")
-    # Force a checkpoint-free WAL presence by not closing; give the writer a
-    # moment to have at least created the WAL file on first write attempt.
-    store.close()
+    try:
+        store.upsert_cooldown(**_cooldown_kwargs())
+    finally:
+        store.close()
 
-    # Recreate a WAL sibling manually to simulate a live, uncheckpointed store.
-    wal_path.write_bytes(b"fake-wal-bytes")
-    corrupt_conn_path = path
-    corrupt_conn_path.write_bytes(b"not a sqlite database at all")
+    # Closing SQLite can remove both sidecars, so supply them after shutdown.
+    path.write_bytes(b"not a sqlite database at all")
+    path.with_name(path.name + "-wal").write_bytes(b"fake-wal-bytes")
+    path.with_name(path.name + "-shm").write_bytes(b"fake-shm-bytes")
 
     store2 = ClaudePoolRuntimeStateStore.open_(path)
     try:
@@ -688,8 +687,11 @@ def test_quarantine_moves_wal_and_shm_siblings_together(tmp_path: Path) -> None:
 
     quarantined_main = list(tmp_path.glob("runtime.sqlite3.quarantined-*"))
     quarantined_wal = list(tmp_path.glob("runtime.sqlite3-wal.quarantined-*"))
+    quarantined_shm = list(tmp_path.glob("runtime.sqlite3-shm.quarantined-*"))
     assert len(quarantined_main) == 1
     assert len(quarantined_wal) == 1
+    # SQLite can rebuild the shared-memory index even during a read-only probe.
+    assert len(quarantined_shm) == 1
 
 
 # --------------------------------------------------------------------------
@@ -709,7 +711,7 @@ def test_same_row_coalescing_keeps_only_the_latest_payload(store_factory) -> Non
 
 
 def test_same_row_coalescing_preserves_the_earliest_queue_position(store_factory) -> None:
-    """Step 4: coalescing may replace the payload, but the row keeps the
+    """Coalescing may replace the payload, but the row keeps the
     earliest queue position — its debounce deadline is anchored to the
     first submission, not reset by later ones for the same row."""
     store = store_factory(debounce_seconds=1.0)
@@ -878,16 +880,14 @@ def test_touch_pin_last_seen_throttled_per_pin_with_expiry(tmp_path: Path) -> No
 # --------------------------------------------------------------------------
 
 
-def test_high_priority_delete_flushes_pending_upsert_first_without_overtaking(store_factory) -> None:
-    """Step 9 / Note A check #4.
-
-    A cooldown upsert is left pending (debounced); a high-priority delete
-    for the *same* row is submitted right after. If priority ever jumped
-    the earlier pending write, the delete would run first and the later
-    insert would leave the row present. The row ending up absent is only
-    possible if the earlier (lower) sequence committed first.
+def test_high_priority_delete_removes_cooldown_and_settles_both_waiters(store_factory) -> None:
+    """The delete may coalesce with the pending upsert. Both waiters must
+    finish before the debounce expires, with the existing row gone.
     """
     store = store_factory(debounce_seconds=5.0)
+    store.upsert_cooldown(**_cooldown_kwargs(reason="existing"), high_priority=True).wait(timeout=2)
+    assert store.get_cooldown("acct-1", "account", "") is not None
+
     pending = store.upsert_cooldown(**_cooldown_kwargs())
     high_priority_delete = store.delete_cooldown("acct-1", "account", "", high_priority=True)
 
@@ -1253,14 +1253,9 @@ def test_failed_pin_delete_does_not_acknowledge_or_retire_an_older_upsert_retry(
 
 
 def test_retried_pin_write_cannot_resurrect_a_row_after_epoch_invalidation(tmp_path: Path) -> None:
-    """Step 9 / Note A check #5.
-
-    A pin upsert fails its first attempts (simulated transient failure) and
-    goes into backoff. While it is still degraded and has not yet
-    succeeded, a high-priority epoch rotation commits and wipes pins. Only
-    once that has already committed does the original write's retry
-    finally succeed. Sequence ordering — not wall-clock retry timing — must
-    determine the final state: the row must not reappear.
+    """A pin upsert enters backoff before a high-priority epoch rotation.
+    Submission order, not retry timing, determines the final state: the
+    older write must not restore the invalidated pin.
     """
     fail_scope = ("pins", b"digest-retry-epoch")
     state = {"fails_remaining": 3}

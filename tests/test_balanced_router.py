@@ -11,10 +11,14 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+from starlette.requests import Request
 
+from claudex.claude.account_pool import AccountCooldownTracker
 from claudex.claude.account_usage_cache import ClaudeAccountUsageCache
 from claudex.balanced.polling import ClaudeUsagePollCoordinator
 from claudex.balanced.router import (
@@ -51,6 +55,7 @@ from claudex.balanced.selection import (
 )
 from claudex.balanced.state_model import PinRow, RestoreResult, RestoreValidationContext
 from claudex.balanced.state_store import ClaudePoolRuntimeStateStore
+from claudex.relay import balanced as relay_balanced
 
 
 _BALANCED_SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src" / "claudex" / "balanced"
@@ -308,7 +313,7 @@ def _claude_code_user_id(session_id: str, account_uuid: str = "client-account-uu
 
 
 def _reference_session_key_digest(seed: bytes, kind: bytes, canonical_utf8: bytes) -> bytes:
-    """Reimplements the task's documented HMAC framing, independent of the module."""
+    """Frame the session-key HMAC independently of the routing implementation."""
     frame = (
         b"claudex-session-key-v1\x00"
         + kind
@@ -327,8 +332,7 @@ def _reference_pin_key_digest(seed: bytes, logical_digest: bytes, family: bytes)
 
 
 # ---------------------------------------------------------------------------
-# Usage poll coordinator (T-18, fix for gap G-1): the public mirror the
-# runtime-owned background driver reads to pace its own loop.
+# The runtime's background driver uses the coordinator's public poll interval.
 # ---------------------------------------------------------------------------
 
 
@@ -501,7 +505,7 @@ def test_stateless_digest_uses_a_distinct_domain_from_session_key_digests() -> N
 
 
 # ==========================================================================
-# Balanced picker core: pressures, weighted HRW, pin map (T-7)
+# Balanced picker core: pressures, weighted HRW, pin map
 # ==========================================================================
 
 
@@ -692,7 +696,7 @@ def test_observation_view_applies_the_freshness_ladder_and_the_matching_warning_
     assert view.has_active_warning("acct-a", "five_hour", now=150.0 + 60) is False
 
 
-# -- quota_family / fable adjudication G --------------------------------------
+# -- quota_family / Fable token boundaries ------------------------------------
 
 
 def test_quota_family_matches_fable_as_a_bounded_case_insensitive_token() -> None:
@@ -739,10 +743,9 @@ def test_emergency_capacity_floors_at_one() -> None:
     assert emergency_capacity(50.0, 0.5) == 25.0
 
 
-def test_emergency_branch_matches_the_amended_c0_formula_for_gate_3_s4() -> None:
-    # gate-3 S4: B at P=20, C at P=60, both in_flight-zeroed to an all-zero ordinary headroom
-    # (the positive-set is empty) -> the amended emergency branch's C0 = max(1, (100-P)*factor)
-    # and W = C0^2/(C0+2M) decide the draw instead.
+def test_emergency_weights_use_warning_adjusted_capacity_when_in_flight_load_exhausts_headroom() -> None:
+    # With no positive headroom, weights use C0 = max(1, (100-P)*factor)
+    # and W = C0^2/(C0+2M), where M is the in-flight count.
     pressure_b, pressure_c = 20.0, 60.0
     in_flight_b, in_flight_c = 40, 20  # exactly zeroes each account's ordinary headroom
     factor = 0.5  # both accounts retain a fresh, matching allowed_warning haircut
@@ -822,7 +825,7 @@ def test_single_account_pool_always_converges_regardless_of_session_key() -> Non
         assert result.account_id == "only-account"
 
 
-# -- cold start / not-cold-start (design v2 §2.4) ------------------------------
+# -- cold start / not-cold-start ----------------------------------------------
 
 
 def test_cold_start_routes_the_first_session_to_the_serving_pin() -> None:
@@ -1806,7 +1809,7 @@ def test_plan_pin_durable_last_seen_none_when_pin_missing() -> None:
 
 
 # ==========================================================================
-# Migration machinery: reservations, waiters, tokens, generation CAS (T-8)
+# Migration machinery: reservations, waiters, tokens, generation CAS
 # ==========================================================================
 
 
@@ -1996,7 +1999,7 @@ def test_generation_cas_loss_when_a_stale_attempts_commit_arrives_after_a_newer_
     # the stale owner times out before its (eventually late) headers arrive.
     router.resolve_migration_owner_terminal(digest, attempt_id="stale-owner", outcome="terminal_failure")
 
-    # a fresh owner re-acquires (Step 6: re-enters the acquisition loop) and commits.
+    # A fresh owner acquires the reservation and commits before the stale headers arrive.
     router.acquire_migration_reservation(
         digest, source_account="acct-a", source_generation=0, target_account="acct-c", attempt_id="fresh-owner"
     )
@@ -2068,35 +2071,81 @@ def test_preheader_failure_lets_a_waiter_become_the_next_owner_not_the_original_
     assert next_reservation.target_account == "acct-c"
 
 
-def test_preheader_terminal_ordering_makes_the_cooldown_visible_before_a_woken_waiter_rereads() -> None:
+def test_preheader_terminal_ordering_makes_the_cooldown_visible_before_a_woken_waiter_rereads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> None:
-        router = _make_router()
-        digest = b"\x15" * 32
-        _place_and_reserve(router, digest)
-        reservation, _ = router.acquire_migration_reservation(
-            digest, source_account="acct-a", source_generation=0, target_account="acct-z", attempt_id="waiter-1"
+        clock = _FakeClock()
+        wall_clock = _FakeClock(2_000_000.0)
+        monkeypatch.setattr(relay_balanced, "time", SimpleNamespace(monotonic=clock, time=wall_clock))
+        monkeypatch.setattr(relay_balanced.server_support, "_account_profile_fingerprint", lambda *_: "profile-b")
+        router = _make_router(clock=clock, wall_clock=wall_clock)
+        runtime = SimpleNamespace(router=router, epoch_seed=b"seed", usage_poll_coordinator=None)
+        key = SessionKey(digest=b"\x15" * 32, kind="content_hash")
+        model = "claude-sonnet-5"
+        router.place_session(
+            session_key=key, model=model, candidates=[_candidate("acct-a")], seed=runtime.epoch_seed
         )
+        await router.submit_new_pin_durability(key.digest)
 
-        cooldowns: dict[str, float] = {}
-        cooldown_seen_by_waiter: dict[str, float] = {}
+        # Only B remains registered, so the pinned request must migrate from A.
+        target = SimpleNamespace(id="acct-b", state="ready", account_incarnation_id="inc-b", email="b@example.com")
+        attempt_started = asyncio.Event()
+        release_response = asyncio.Event()
 
-        async def waiter() -> None:
+        async def get_credentials() -> SimpleNamespace:
+            return SimpleNamespace(access_token="synthetic", account_uuid=None)
+
+        async def on_request(_request: httpx.Request) -> httpx.Response:
+            attempt_started.set()
+            await release_response.wait()
+            return httpx.Response(429, headers={"retry-after": "120"}, json={"error": "quota"})
+
+        def get_target_deadline() -> float | None:
+            return router.account_cooldown_deadline(
+                target.id, account_incarnation_id=target.account_incarnation_id, account_profile_fingerprint="profile-b"
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(on_request)) as client, asyncio.TaskGroup() as group:
+            state = SimpleNamespace(
+                http_client=client,
+                claude_ambient_accounts=None,
+                claude_account_auth_managers={target.id: SimpleNamespace(get_credentials=get_credentials)},
+                claude_account_cooldowns=AccountCooldownTracker(),
+                claude_account_usage_cache=SimpleNamespace(peek=lambda _: None),
+            )
+            request = Request({
+                "type": "http", "path": "/v1/messages", "method": "POST", "headers": [],
+                "query_string": b"", "app": SimpleNamespace(state=state),
+            })
+            body = {"model": model}
+            owner = group.create_task(relay_balanced._serve_balanced_pinned_message(
+                request, json.dumps(body).encode(), body, runtime, {target.id: target}, key, model
+            ))
+            await attempt_started.wait()
+            reservation, is_owner = router.acquire_migration_reservation(
+                key.digest, source_account="acct-a", source_generation=0, target_account="acct-z", attempt_id="waiter-1"
+            )
+            assert not is_owner and reservation.target_account == target.id
+            assert get_target_deadline() is None
+
+            # The event loop may not resume the waiter until after the owner returns.
+            deadlines_at_signal: list[float | None] = []
+            signal = reservation.resolved_event.set
+
+            def on_wake() -> None:
+                deadlines_at_signal.append(get_target_deadline())
+                signal()
+
+            monkeypatch.setattr(reservation.resolved_event, "set", on_wake)
+            release_response.set()
             await router.wait_for_migration_reservation(reservation)
-            cooldown_seen_by_waiter.update(cooldowns)  # re-read AFTER the wait resolves
+            assert reservation.outcome == "retryable_preheader_failure"
+            assert deadlines_at_signal == [clock() + 120]
+            assert get_target_deadline() == clock() + 120
+        assert owner.result().status_code == 429
 
-        waiter_task = asyncio.create_task(waiter())
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(waiter_task), timeout=0.05)
-
-        # design v2 §4.4's terminal ordering: (1) classify (2) install cooldown/evidence
-        # (3) fence target - all in memory, BEFORE (4) resolve+wake.
-        cooldowns["acct-b"] = 999.0
-        router.resolve_migration_preheader_failure(digest, attempt_id="owner-1", outcome="retryable_preheader_failure")
-
-        await asyncio.wait_for(waiter_task, timeout=1.0)
-        assert cooldown_seen_by_waiter == {"acct-b": 999.0}
-
-    asyncio.run(scenario())
+    asyncio.run(asyncio.wait_for(scenario(), timeout=2))
 
 
 def test_owner_cleanup_is_idempotent_after_success() -> None:
@@ -2198,7 +2247,7 @@ def test_migration_reserved_pin_survives_eviction_pressure_and_becomes_evictable
     assert router.get_pin(digest) is None  # now evictable like any ordinary pin
 
 
-# -- account removal transition matrix, §5.7 cases 1-5 -----------------------
+# -- account removal transition matrix ---------------------------------------
 
 
 def test_account_removal_case_1_deletes_an_ordinary_pin_with_no_active_migration() -> None:
@@ -2348,15 +2397,14 @@ def test_mode_stopped_resolves_the_reservation_like_any_other_terminal_outcome()
 
 # ==========================================================================
 # Durable cooldowns, Fable family gate, capability evidence, removal cleanup
-# (T-12, design v2 §6.4/§5.5/§5.7, adjudication G)
 # ==========================================================================
 
 _GATE_NOW = 1_000_000.0
 
 
 def _gate_satisfying_view(*, five_hour_age_seconds: float = 0.0) -> ObservationView:
-    """An `ObservationView` satisfying every non-family/non-status §6.4 gate
-    condition: `fable_weekly` >=99%, `five_hour`/`seven_day` <=70%, all fresh
+    """An `ObservationView` satisfying the usage conditions for a family
+    cooldown: `fable_weekly` >=99%, `five_hour`/`seven_day` <=70%, all fresh
     (<=15 min old unless overridden), with a valid future Fable reset.
     """
     view = ObservationView()
@@ -3516,12 +3564,10 @@ def test_required_startup_rotation_fails_on_sqlite_full_without_publishing(
 
 
 # ==========================================================================
-# `ClaudeBalancedRuntime.exit_mode` cancellation safety (T-22, fix for gap
-# G-7(a)): everything before a successful `persist()` is pre-commit -- ANY
-# `BaseException`, including `asyncio.CancelledError`, restores "active"
-# with the epoch/store untouched; everything after is finalization, run in
-# a cancellation-shielded task so it always completes even if the caller
-# is cancelled partway through.
+# `ClaudeBalancedRuntime.exit_mode` treats successful `persist()` as the
+# commit point. Any `BaseException` during drain or persistence, including
+# `asyncio.CancelledError`, restores "active" with the epoch/store untouched.
+# After commit, shielded finalization runs to completion despite cancellation.
 # ==========================================================================
 
 
