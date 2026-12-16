@@ -1075,6 +1075,7 @@ _PRIVATE_MARKER = "zq7-private-prose-marker"
     ('{"shows_level":7}', "invalid"), ('{"shows_level":"maybe"}', "invalid"),
     ('yes', "invalid_json"), ('not json at all', "invalid_json"),
     ('{"shows_level":"yes"} trailing prose ' + _PRIVATE_MARKER, "invalid_json"),
+    ('{"shows_level":"yes","rationale":"' + _PRIVATE_MARKER + '"}', "yes"),
     ('{"shows_level":"no","rationale":"' + _PRIVATE_MARKER + '"}', "no"),
 ])
 def test_label_judgment_logs_the_label_and_the_verdict_without_the_reply(
@@ -1094,8 +1095,7 @@ def test_label_judgment_logs_the_label_and_the_verdict_without_the_reply(
     assert json.dumps("Thinking effort\n6 Pro") in diagnostics[0]
     assert "verdict=" + verdict in diagnostics[0]
     assert _PRIVATE_MARKER not in caplog.text
-    if verdict != "yes":
-        assert reply not in caplog.text
+    assert reply not in caplog.text
 
 
 @pytest.mark.parametrize("label", ["6 Medium", "", "Pro" + "x" * 78])

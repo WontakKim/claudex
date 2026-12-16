@@ -183,10 +183,15 @@ def test_save_storage_state_is_atomic_private_and_leaves_no_temp_file(
     assert list(path.parent.iterdir()) == [path]
 
 
+@pytest.mark.parametrize("is_session_save", [False, True], ids=["private-writer", "session-save"])
 def test_private_json_writer_fsyncs_file_then_replace_then_directory(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, is_session_save: bool
 ) -> None:
     path = tmp_path / "runtime" / "gptpro" / "session.json"
+    state = _storage_state()
+    previous = _storage_state(token="previous-token")
+    if is_session_save:
+        auth_support.write_private_json_atomic(path, previous)
     events: list[str] = []
     real_replace = auth_support.os.replace
 
@@ -195,15 +200,23 @@ def test_private_json_writer_fsyncs_file_then_replace_then_directory(
         events.append("directory-fsync" if stat.S_ISDIR(mode) else "file-fsync")
 
     def recording_replace(source: Path, destination: Path) -> None:
+        assert Path(destination) == path
+        if is_session_save:
+            assert json.loads(path.read_text(encoding="utf-8")) == previous
+        assert json.loads(Path(source).read_text(encoding="utf-8")) == state
         events.append("replace")
         real_replace(source, destination)
 
     monkeypatch.setattr(auth_support.os, "fsync", recording_fsync)
     monkeypatch.setattr(auth_support.os, "replace", recording_replace)
 
-    auth_support.write_private_json_atomic(path, _storage_state())
+    if is_session_save:
+        asyncio.run(session.save_storage_state(_FakeStorageContext(state), path))
+    else:
+        auth_support.write_private_json_atomic(path, state)
 
     assert events == ["file-fsync", "replace", "directory-fsync"]
+    assert json.loads(path.read_text(encoding="utf-8")) == state
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(path.parent.parent.stat().st_mode) == 0o700

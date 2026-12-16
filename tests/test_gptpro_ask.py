@@ -1055,7 +1055,10 @@ def test_invalid_composer_attachment_count_blocks_send(
     class InvalidAttachmentPage(_FakePage):
         async def evaluate(self, expression: str, argument: Any = None) -> Any:
             if expression == ask.attachments.READ_COMPOSER_ATTACHMENT_STATE_JS:
-                return {"ready": {"notes.txt": count}}
+                return {
+                    "ready": {"notes.txt": count},
+                    "processing": {}, "failed": {}, "unknown": {},
+                }
             return await super().evaluate(expression, argument)
 
     page = InvalidAttachmentPage()

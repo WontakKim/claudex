@@ -215,6 +215,7 @@ document.addEventListener('click', event => {
   drawCaption();
 });
 document.addEventListener('keydown', event => {
+  if (config.recordKeys) actions.push(['keydown', event.key]);
   if (event.key === 'Escape' && !menu.hidden) {
     menu.hidden = !config.visibleAfterClose;
     picker().setAttribute('aria-expanded', 'false');
@@ -559,7 +560,8 @@ def test_power_feedback_recovers_locally(tmp_path, config):
 def test_unverified_power_feedback_never_receives_a_key_or_prompt(tmp_path, config):
     healer = _StructuralHealer()
     actions = asyncio.run(_run_ask(
-        tmp_path, {**config, 'pickerAlwaysShowsPro': True}, expect_failure=True, healer=healer,
+        tmp_path, {**config, 'pickerAlwaysShowsPro': True, 'recordKeys': True},
+        expect_failure=True, healer=healer,
     ))
     assert actions == [['open', 'Medium']]
     assert healer.calls == []
@@ -1053,17 +1055,19 @@ def test_a_rediscovered_power_control_that_stops_moving_fails_once_without_cachi
 @pytest.mark.parametrize('problem', ['ambiguous', 'backoff'])
 def test_post_key_power_recovery_needs_one_candidate_and_an_available_healer(tmp_path, problem):
     config = {'driftOnKey': 1} if problem == 'backoff' else {'ambiguousOnKey': 1}
-    book = locators.LocatorBook(tmp_path / 'locators.json', healer=_StructuralHealer())
+    healer = _StructuralHealer()
+    book = locators.LocatorBook(tmp_path / 'locators.json', healer=healer)
     if problem == 'backoff':
         # An earlier post-key rediscovery whose control then stopped moving leaves the backoff.
         asyncio.run(_run_ask(
             tmp_path, {'driftOnKey': 1, 'stallAfter': 1}, expect_failure=True, book=book,
         ))
         assert locators.LocatorBook(tmp_path / 'locators.json').refusal('en', 'power') is not None
-    healer = _StructuralHealer()
+        assert len(healer.calls) == 1
+        healer.calls.clear()
     errors = []
     actions = asyncio.run(_run_ask(
-        tmp_path, config, expect_failure=True, healer=healer, book=book, errors=errors,
+        tmp_path, config, expect_failure=True, book=book, errors=errors,
     ))
     assert actions == [['open', 'Medium'], ['key', 'Medium']]
     assert healer.calls == []
