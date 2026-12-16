@@ -11,7 +11,7 @@ in-process). Modes are selected via CLAUDEX_FAKE_CLAUDE_MODE:
                          proving the session fails fast on denial
 
 The URL uses the real ``claude.com/cai/oauth/authorize`` shape so the login
-session's spike-derived regex matches. ``CLAUDEX_TEST_LEADER_PID_FILE`` gets
+session's regex matches. ``CLAUDEX_TEST_LEADER_PID_FILE`` gets
 the child's pid for process-group assertions.
 """
 

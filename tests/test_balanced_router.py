@@ -713,7 +713,7 @@ def test_quota_family_rejects_fable_as_a_substring_of_a_larger_word() -> None:
     assert binding_windows("default") == ("five_hour", "seven_day")
 
 
-# -- positive-set rule + amended emergency branch -----------------------------
+# -- positive-set rule + emergency branch -------------------------------------
 
 
 def test_positive_set_rule_excludes_the_zero_weight_account_when_a_positive_candidate_exists() -> None:
