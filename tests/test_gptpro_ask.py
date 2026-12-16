@@ -2496,6 +2496,8 @@ class _GeneratedFilePage(_FakePage):
     ("metadata", "failure"),
     [
         ({"model_slug": "gpt-6-thinking"}, "model_mismatch"),
+        ({"model_slug": "gpt-6.3-astra-wm", "thinking_effort": "max"}, "model_mismatch"),
+        ({"model_slug": "gpt-6.3-astra-wm"}, "model_unverified"),
         (None, "model_unverified"),
     ],
 )

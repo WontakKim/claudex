@@ -971,6 +971,8 @@ def test_detach_poller_completes_finished_marker_turn_and_closes_tab() -> None:
     ("metadata", "failure"),
     [
         ({"model_slug": "gpt-6-thinking"}, "model_mismatch"),
+        ({"model_slug": "gpt-6.3-astra-wm", "thinking_effort": "max"}, "model_mismatch"),
+        ({"model_slug": "gpt-6.3-astra-wm"}, "model_unverified"),
         ({"default_model_slug": "gpt-6-pro"}, "model_unverified"),
     ],
 )

@@ -450,18 +450,26 @@ ChatGPT rather than resending the question.
 
 ### Completed answer verification
 
-The gateway returns a finished, nonempty answer only when every assistant
-message contributing answer text or linked files for the submitted nonce
-identifies a supported Pro model (currently `gpt-6-pro`). A Pro terminal message
-does not validate earlier answer messages. The gateway uses each contributing
-message's actual or resolved model ID, not the default model, status, a model
-name in the text, or metadata from excluded commentary, tools, or prior turns.
-This check applies to direct answers and to both automatic and manual recovery.
+For direct answers and both automatic and manual recovery, the gateway returns
+only a finished, nonempty answer matching the submitted nonce. It checks the
+server metadata of every assistant message that contributes text or linked files.
+Each message must have a valid `metadata.model_slug` or `metadata.resolved_model_slug`.
+If both IDs are present, they must agree.
 
-- `model_mismatch`: A contributing answer message identifies a model other than
-  a supported Pro model.
-- `model_unverified`: A contributing answer message has missing, malformed, or
-  conflicting model metadata, so the gateway cannot verify the answer as Pro.
+- `gpt-6-pro` identifies Pro without a separate effort field.
+- `gpt-6.3-astra-wm` is shared by all six GPT-6.3 Astra presets. Only
+  `metadata.thinking_effort: ultra` on that same message identifies Pro.
+  `max` is one step below Pro.
+
+The picker, default model, status, answer text, `reasoning_effort`, and metadata
+from other messages cannot supply this proof. A Pro terminal message does not
+validate earlier answer messages.
+
+- `model_mismatch`: A contributing message identifies an unsupported model or
+  a lower Astra effort (`min`, `standard`, `extended`, `xhigh`, or `max`).
+- `model_unverified`: A contributing message has no model ID, a malformed ID,
+  or conflicting IDs. For Astra, a missing, malformed, or unknown effort also
+  produces this failure.
 
 Both failures mean the gateway found a completed answer but rejected it. It does
 not return the answer, download its files, bind the thread, continue polling, or

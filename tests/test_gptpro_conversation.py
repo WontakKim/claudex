@@ -11,6 +11,9 @@ from claudex.gptpro import conversation
 NONCE = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 NONCE_MARKER = conversation.build_nonce_marker(NONCE)
 CONVERSATION_ID = "0fdbc1f1-8f05-4cba-865b-b677490fba9c"
+ASTRA_MODEL_SLUG = "gpt-6.3-astra-wm"
+ASTRA_PRO_METADATA = {"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "ultra"}
+LEGACY_PRO_METADATA = {"model_slug": "gpt-6-pro"}
 
 
 def test_is_conversation_id_accepts_mixed_case_canonical_uuid() -> None:
@@ -92,6 +95,22 @@ def test_rejects_non_pro_model(slug: str) -> None:
         ({"model_slug": "gpt-6-pro"}, "verified_pro"),
         ({"resolved_model_slug": "gpt-6-pro"}, "verified_pro"),
         ({"model_slug": "gpt-6-pro", "default_model_slug": "gpt-6-thinking"}, "verified_pro"),
+        (ASTRA_PRO_METADATA, "verified_pro"),
+        ({"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "min"}, "model_mismatch"),
+        ({"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "standard"}, "model_mismatch"),
+        ({"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "extended"}, "model_mismatch"),
+        ({"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "xhigh"}, "model_mismatch"),
+        ({"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "max"}, "model_mismatch"),
+        ({"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "high"}, "model_unverified"),
+        ({"model_slug": ASTRA_MODEL_SLUG}, "model_unverified"),
+        ({"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": ["ultra"]}, "model_unverified"),
+        ({"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": " ultra "}, "model_unverified"),
+        ({"model_slug": ASTRA_MODEL_SLUG, "reasoning_effort": "ultra"}, "model_unverified"),
+        ({"resolved_model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "ultra"}, "verified_pro"),
+        ({"default_model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "ultra"}, "model_unverified"),
+        ({**ASTRA_PRO_METADATA, "resolved_model_slug": ASTRA_MODEL_SLUG}, "verified_pro"),
+        ({**ASTRA_PRO_METADATA, "resolved_model_slug": "gpt-6-pro"}, "model_unverified"),
+        ({"model_slug": "gpt-6-thinking", "thinking_effort": "ultra"}, "model_mismatch"),
         ({"resolved_model_slug": "gpt-6-thinking"}, "model_mismatch"),
         (None, "model_unverified"),
         ("gpt-6-pro", "model_unverified"),
@@ -130,23 +149,32 @@ def test_verifies_selected_answer_ignoring_excluded_messages(
 
 @pytest.mark.parametrize("channel", [None, "final"])
 @pytest.mark.parametrize(
-    ("metadata", "verification"),
+    ("first_metadata", "final_metadata", "verification"),
     [
-        ({"model_slug": "gpt-6-thinking"}, "model_mismatch"),
-        ({}, "model_unverified"),
-        ({"model_slug": "gpt-6-pro"}, "verified_pro"),
+        ({"model_slug": "gpt-6-thinking"}, LEGACY_PRO_METADATA, "model_mismatch"),
+        ({}, LEGACY_PRO_METADATA, "model_unverified"),
+        (LEGACY_PRO_METADATA, LEGACY_PRO_METADATA, "verified_pro"),
+        ({"model_slug": ASTRA_MODEL_SLUG}, ASTRA_PRO_METADATA, "model_unverified"),
+        (ASTRA_PRO_METADATA, {"model_slug": ASTRA_MODEL_SLUG}, "model_unverified"),
+        (
+            {"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "max"},
+            ASTRA_PRO_METADATA,
+            "model_mismatch",
+        ),
+        (ASTRA_PRO_METADATA, ASTRA_PRO_METADATA, "verified_pro"),
     ],
 )
 def test_verifies_every_contributing_answer_message(
-    channel: str | None, metadata: dict[str, str], verification: str,
+    channel: str | None, first_metadata: dict[str, str], final_metadata: dict[str, str],
+    verification: str,
 ) -> None:
     user = _node("user", None, "user", [NONCE_MARKER])
     first = _node("first", "user", "assistant", ["[notes](sandbox:/mnt/data/notes.md)"],
                   channel=channel)
-    first["message"]["metadata"] = metadata
+    first["message"]["metadata"] = first_metadata
     final = _node("final", "first", "assistant", ["final answer"],
                   channel=channel, end_turn=True)
-    final["message"]["metadata"] = {"model_slug": "gpt-6-pro"}
+    final["message"]["metadata"] = final_metadata
     fixture = _conversation(user, first, final, current_node="final")
 
     turn = conversation.extract_assistant_turn(fixture, NONCE_MARKER)

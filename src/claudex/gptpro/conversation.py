@@ -273,7 +273,16 @@ def _verify_answer_model(message: Mapping[str, Any]) -> AnswerModelVerification:
         return "model_unverified"
     if "gpt-6-pro" in model_ids:
         return "verified_pro"
-    return "model_mismatch"
+    if "gpt-6.3-astra-wm" not in model_ids:
+        return "model_mismatch"
+
+    # Astra presets share one model ID; "max" is one step below Pro.
+    effort = metadata.get("thinking_effort")
+    if effort == "ultra":
+        return "verified_pro"
+    if effort in ("min", "standard", "extended", "xhigh", "max"):
+        return "model_mismatch"
+    return "model_unverified"
 
 
 def extract_assistant_turn(
