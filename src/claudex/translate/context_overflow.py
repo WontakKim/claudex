@@ -11,8 +11,7 @@ logger = logging.getLogger(__name__)
 
 # Claude Code triggers its context compaction by matching the literal Anthropic
 # error text "prompt is too long" (error codes are ignored), so Codex context
-# overflow errors must be rewritten to carry that phrase. Detection mirrors
-# CLIProxyAPI's codex_executor_terminal.go classification.
+# overflow errors must be rewritten to carry that phrase.
 _CONTEXT_OVERFLOW_CODES = frozenset({"context_length_exceeded", "context_too_large"})
 _CONTEXT_OVERFLOW_PHRASES = (
     "context window",

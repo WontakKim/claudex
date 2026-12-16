@@ -1,8 +1,7 @@
 """Translate Codex Responses API events into Anthropic Messages API events.
 
-Ported from CLIProxyAPI's codex/claude response translator. The streaming
-translator is a state machine that turns the flat Responses event stream into
-Claude's block-oriented SSE protocol:
+The streaming translator turns the flat Responses event stream into Claude's
+block-oriented SSE protocol:
 
 - one Codex ``reasoning`` item -> one Claude ``thinking`` block; its
   ``encrypted_content`` is emitted as a ``signature_delta`` so the client can

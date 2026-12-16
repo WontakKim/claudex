@@ -15,15 +15,19 @@ uv run claudex-gateway compact off                    # disable
 
 When a compatible daemon is identified, the command uses its authenticated
 `GET`/`PUT /admin/settings/compaction` API, so successful changes take effect
-immediately with no restart. An identified older daemon returning `404` or
-`405` falls back to the settings file and warns that a restart is
-required. With no listener, or a confirmed foreign process on the port,
-the command reads or writes `settings.json` directly (picked up the next
-time the gateway starts). Ambiguous reachability fails closed for `set`
-and `off` and shows settings-file state with an unreachable warning for
-the read-only form. Any other failure from an identified daemon — an
-error status such as the environment-lock `409`, a malformed response, or
+immediately with no restart. Any failure from an identified daemon other than
+`404` or `405` — including an environment-lock `409`, a malformed response, or
 a transport failure — exits non-zero without a local settings-file fallback.
+
+With no listener, a confirmed foreign process, or an older daemon returning
+`404` or `405`, `compact` shows the locally resolved setting. `set` and `off`
+write `settings.json` for the next startup and warn if the running daemon is
+too old to apply the change. These writes do not change
+`CLAUDEX_COMPACTION_MODEL`: when set, it overrides the file both for local
+reads and at startup, even if empty (disabled). Unset it before starting the
+gateway to use the saved setting. If reachability is ambiguous, `compact`
+shows the local setting with a warning and refuses to write.
+
 For a write request, a lost or unusable response does not prove the server
 rejected the change. Once the daemon is reachable, query its current target
 with `uv run claudex-gateway compact` before retrying.
@@ -76,15 +80,20 @@ configuration and authentication, without requiring client Anthropic credentials
 credentials are not forwarded to these providers. If a custom provider is
 configured without an API key, the custom attempt is unauthenticated.
 
-Connection failures and non-2xx responses before stream commitment fall back
-to the original mapped backend. For native Claude and Messages
-destinations, commitment occurs when the upstream HTTP request is accepted
-with a 2xx response. Responses destinations commit the downstream stream
-after the first decoded event passes basic envelope checks, not full
-event-specific validation. An upstream HTTP 200 alone is not enough: a failed
-envelope check still falls back, but malformed event-specific data discovered
-after commitment may produce an in-band SSE error without fallback.
-Non-streaming attempts fall back unless a complete, valid response is obtained.
+Connection failures and rejected HTTP statuses fall back to the original
+mapped backend. Direct Claude and custom Messages streams commit on HTTP 2xx,
+and Kimi streams on HTTP 200. Responses streams commit only after the first
+decoded event passes basic envelope checks. A failed check still allows
+fallback. After commitment, errors such as malformed event data can surface
+in-band, but the gateway does not retry the mapped backend.
+
+Non-streaming attempts can still fall back after HTTP success if reading or
+processing the response fails. A `rerouted` result does not guarantee a complete
+summary. Direct Claude accepts any JSON object the gateway can parse and
+re-serialize, even `{}`. Kimi and custom Messages also require `type: "message"`.
+Responses destinations must produce a message from translated events, but a
+`response.incomplete` event can end that message.
+
 Responses destinations reuse
 the [Responses stream liveness](providers.md#responses-stream-liveness) behavior;
 native Claude and Messages destinations do not.
@@ -99,6 +108,10 @@ with Claude Code `2.1.223` — re-verified against the client binary before
 ever being changed, never guessed. Detection also accepts the compaction
 instruction when it follows exact `Tool loaded.` note blocks, as observed
 in Claude Code `2.1.286` requests.
+
+Use the gateway's own host for these admin requests. If `CLAUDEX_LOCAL_TOKEN`
+is configured, add `-H 'Authorization: Bearer <local-token>'` to each `curl`
+command, replacing `<local-token>` with the configured value.
 
 ```sh
 curl http://127.0.0.1:8787/admin/settings/compaction
@@ -115,9 +128,8 @@ curl -X PUT http://127.0.0.1:8787/admin/settings/compaction \
 ```
 
 `GET`/`PUT /admin/settings/compaction` read and change the same `compaction.model`
-setting on a running gateway, honoring the same `CLAUDEX_LOCAL_TOKEN` and
-Host guard as the other admin routes; a `PUT` persists the change to
-`settings.json` and, like the mapping API, is refused with `409` when
+setting on a running gateway. A `PUT` persists the change to `settings.json`
+and, like the mapping API, is refused with `409` when
 `CLAUDEX_COMPACTION_MODEL` is set in the environment. The [`compact`
 command](#compact-command) is a CLI front end for this same API. To disable
 rerouting, send `PUT {"model": null}`; the API removes the stored

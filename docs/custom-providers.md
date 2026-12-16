@@ -96,14 +96,15 @@ upstream rejects `minimal` and `medium` but accepts `low`:
 The map applies to every model routed through that provider unless overridden
 for a specific target by `model_reasoning_effort_map` (see
 [Target-scoped reasoning policies](#target-scoped-reasoning-policies)). Each
-outgoing `reasoning.effort` is looked up once immediately before transmission,
-after Claude-to-Responses translation and any global `reasoning_effort`
-override. Only explicit matches are replaced; mappings are not chained.
-Unlisted values, missing reasoning fields, and other request fields are
-preserved. An omitted map or `{}` preserves the default behavior.
-Connection-test requests use the same mapping. This setting does not select a
-vendor, infer model capabilities, or send vLLM-specific template parameters. It
-is not supported by the Anthropic-compatible family.
+outgoing `reasoning.effort` is looked up once immediately before transmission.
+For inference, the input is the translated effort or the global
+`reasoning_effort` override. Connection tests use the same mapping but start
+from `low`, regardless of that override. Only explicit matches are replaced;
+mappings are not chained. Unlisted values, missing reasoning fields, and other
+request fields are preserved. An omitted map or `{}` preserves the default
+behavior. This setting does not select a vendor, infer model capabilities, or
+send vLLM-specific template parameters. It is not supported by the
+Anthropic-compatible family.
 
 A mapped request uses the existing Claude-to-Responses translation path. Apart
 from the optional effort mapping and target-scoped summary omission, the
@@ -123,15 +124,20 @@ buffered. These are fixed relay intervals, not custom-provider settings.
 An upstream `401` is returned as an upstream error. The gateway does not refresh
 or retry a custom OpenAI-compatible credential.
 
-Tool input schemas reach this family exactly as the client sent them: the
-Codex-only regex rewriting does not apply, and `tool_schema_regex_compat` is
-not a valid key for this family. The gateway still checks tools locally, as on
-other [Responses routes](providers.md#mcp-tool-search-and-context-usage):
+This family preserves regex syntax in function schemas. Codex-only regex
+rewriting does not apply, and `tool_schema_regex_compat` is not a valid key
+for this family. As on other Responses routes, the gateway omits the root
+`$schema` from outbound `parameters`, defaults a missing `type` to `"object"`,
+and adds `properties: {}` to object schemas missing `properties`. It restores
+the declared root dialect for local validation.
 
-- Before any upstream request, an active tool with an invalid parameter schema,
-  an unsupported root `$schema` dialect, or an external `$ref` is rejected with
-  `400 invalid_request_error` on both `/v1/messages` and
-  `/v1/messages/count_tokens`.
+The same [Responses checks](providers.md#mcp-tool-search-and-context-usage) apply:
+
+- Before ordinary Responses inference and during token counting, an invalid
+  active function schema, an unsupported root `$schema` dialect, or a `$ref`
+  that cannot be resolved within the schema returns `400 invalid_request_error`
+  on `/v1/messages` and `/v1/messages/count_tokens`. Catalog lookups can run
+  first, and a native Messages compaction reroute can bypass this check.
 - Each completed upstream function call is validated against the latest
   definition of that tool before a `tool_use` block is emitted. Arguments that
   fail validation end the response with an API error instead of a tool call: a
@@ -206,10 +212,11 @@ calls, custom compaction reroute destinations, and `/admin/test` probes all
 apply the same rules to their final upstream target. Built-in providers and
 native Messages routes are unaffected.
 
-**Effort precedence and one-pass lookup.** After Claude-to-Responses translation
-and any global `reasoning_effort` override, the gateway selects at most one
-entry from `model_reasoning_effort_map` (the first matching selector), then
-looks up the original outbound `reasoning.effort` once:
+**Effort precedence and one-pass lookup.** For ordinary requests and compaction
+reroutes, the original effort comes from Claude-to-Responses translation or the
+global `reasoning_effort` override. For `/admin/test` it is always `low` before
+mapping. The gateway selects the first matching `model_reasoning_effort_map`
+entry, if any, then looks up that original `reasoning.effort` once:
 
 1. If the selected rule's map contains that original effort, its mapped value
    is sent.
@@ -388,11 +395,11 @@ provider's name, streaming events outside `message_start`, streaming and
 non-streaming model restoration, response ownership, header and credential
 policy, and the local token-count fallback. The relay's top-level model-only
 request rewrite is the basis for the tool, thinking, and signature preservation
-described above. For the Responses family, deterministic tests also cover the
-verbatim tool schemas, the local schema checks, and ECMAScript pattern
-enforcement on streamed and non-streamed function calls. This coverage is not a
-live external-provider end-to-end validation, and whether Claude Code retries
-after an argument-validation error has not been verified.
+described above. For the Responses family, deterministic tests also cover
+schema normalization, preservation of regex syntax, local dialect checks, and
+ECMAScript pattern enforcement on streamed and non-streamed function calls.
+This coverage is not a live external-provider end-to-end validation, and whether
+Claude Code retries after an argument-validation error has not been verified.
 
 Z.AI is a possible use case for the generic Anthropic-compatible family only if
 the exact provider surface is tested against this contract. It is not a

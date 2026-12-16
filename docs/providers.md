@@ -64,15 +64,19 @@ catalog without a removal event, so live availability and permissions still
 belong to the client's executor. Tool errors remain errors in the translated
 conversation.
 
-Responses routes validate tool schemas locally. If any tool callable in the
-request has an invalid schema, declares an unsupported `$schema` dialect, or
-uses a `$ref` that the schema does not embed, both `/v1/messages` and
-`/v1/messages/count_tokens` fail with HTTP 400 `invalid_request_error` before
-anything is sent upstream. The message names the function (a name that is not a
-valid Responses function name appears as its `mcp__gw_` alias). The gateway
-never retrieves remote schemas, so fix that MCP server's tool schema or
-disconnect the server. With tool search disabled, every connected MCP tool is
-callable and therefore checked.
+Responses routes validate callable function schemas locally before ordinary
+Responses inference and when estimating tokens. An invalid parameter schema,
+an unsupported root `$schema` dialect, or a `$ref` that cannot be resolved
+within the schema returns HTTP 400 `invalid_request_error` on `/v1/messages`
+and `/v1/messages/count_tokens`. Catalog lookups can precede validation. A
+[compaction reroute](compaction.md#compaction-reroute) to native Messages can
+succeed without the source route running this check.
+
+The error names the function (a name that is not a valid Responses function
+name appears as its `mcp__gw_` alias). The gateway never retrieves remote
+schemas, so fix that MCP server's tool schema or disconnect the server.
+With tool search disabled, every connected MCP tool is callable and therefore
+checked.
 
 The gateway also validates completed function arguments against the current
 schema before emitting an executable call. Text and reasoning still stream,

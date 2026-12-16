@@ -92,17 +92,14 @@ async def _relay_via_responses_backend(
     `can_reroute=False` executes an already selected destination once, using
     the captured `_config`, without re-entering the compaction trigger.
 
-    Before translation, a Responses-mapped request also carries the compaction
-    reroute trigger: when `config.compaction_model` is set, the
-    body is a detected Claude Code compaction request (Signal A), and the
-    mapped model's configured or catalog context window is a real (non-bool)
-    integer the estimated prompt overflows, the request is diverted to
-    `_reroute_compaction` before translation or payload adaptation runs. A
-    `None` return from that helper means
-    "fall back": translation then runs against the untouched original body
-    exactly as an ordinary mapped request would, and the context window
-    already resolved for the trigger check is reused rather than looked up
-    again.
+    With a compaction target configured, a detected compaction request
+    (Signal A) can reroute if its estimated prompt exceeds the mapped model's
+    known context window. For requests with tools or tool additions/removals,
+    the estimate uses a translation preview so it counts active schemas.
+    The reroute decision precedes the source backend's payload adaptation
+    and function validator compilation.
+    If the destination is identical or the reroute helper returns `None`,
+    the mapped path uses the original body and the window already resolved.
     """
     config: GatewayConfig = _config or request.app.state.config
     provider = route.provider
@@ -491,19 +488,15 @@ async def _reroute_compaction(
     `_route_for_request` or `_passthrough_to_anthropic`, so the canonical
     target can never re-enter the model map and recurse, no matter how it
     might substring-match a map key. Redirects are never followed and there
-    is no application-level retry: exactly one Anthropic attempt per
-    triggered request, and every 3xx response is treated as a non-2xx
-    outcome rather than a followed redirect.
+    is no application-level retry: at most one Anthropic attempt, skipped
+    when no credential header survives filtering.
 
-    `stream:false` and `stream:true` share every step through the HTTP
-    response: only an HTTP 2xx status commits the reroute, and any transport
-    failure or non-2xx status before that point falls back to the mapped
-    path with the untouched original body, closing the response without
-    reading or logging it. Once 2xx is accepted, `stream:false` reads and
-    re-serves the whole JSON body here; `stream:true` hands the still-open
-    response to `_relay_compaction_stream`, which owns it from that point on
-    and relays `aiter_bytes()` unchanged as the returned `StreamingResponse`
-    body.
+    Failure to obtain 2xx headers falls back to the mapped path.
+    For `stream:true`, HTTP 2xx commits the reroute: `_CompactionStreamRelay`
+    owns the open response and reports later read failures in-band. For
+    `stream:false`, even a 2xx can fall back on read, parse, or serialization
+    failure. The buffered body must be a JSON object, not necessarily a
+    complete Anthropic message.
     """
 
     def record(outcome: str, detail: str | None) -> int:
