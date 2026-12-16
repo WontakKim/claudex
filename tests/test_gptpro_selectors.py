@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import subprocess
 from collections.abc import Iterator
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import pytest
 from playwright.async_api import async_playwright
+from playwright.sync_api import sync_playwright
 
 from claudex.gptpro import selectors
 
@@ -243,16 +245,41 @@ def test_composer_selector_targets_the_contenteditable_composer() -> None:
 
 
 def test_thread_composer_selectors_exclude_an_unrelated_form_with_the_same_controls() -> None:
-    submit, stop = _send_button(), _stop_button()
-    composer = _composer_form(submit, stop, _start_voice_button())
-    composer.attributes = {"data-thread-find-composer": "", "data-composer-placement": ""}
-    other = _composer_form(_send_button(), _stop_button())
-    other.attributes = {}
-    dom = _Element("main", None, other, composer)
-
-    assert _select(dom, selectors.COMPOSER_SELECTOR) == [composer.children[1]]
-    assert _select(dom, selectors.SEND_BUTTON_SELECTOR) == [submit]
-    assert _select(dom, selectors.STOP_BUTTON_SELECTOR) == [stop]
+    controls = """
+        <button type="button" aria-label="Attach files"></button>
+        <div id="{form}-composer" class="ProseMirror" contenteditable="true"
+             role="textbox" aria-label="Ask ChatGPT"></div>
+        <button id="{form}-send" type="submit" aria-label="Send"
+                class="cursor-interaction size-token-button-composer"></button>
+        <button id="{form}-stop" type="button" aria-label="Stop"
+                class="cursor-interaction size-token-button-composer"></button>
+        <button type="button" aria-label="Start Voice" data-state="closed"
+                class="cursor-interaction size-token-button-composer"></button>
+    """
+    with sync_playwright() as playwright:
+        executable = Path(playwright.chromium.executable_path)
+        if not executable.is_file() and os.environ.get("GPTPRO_REQUIRE_BROWSER") != "1":
+            pytest.skip("No local Chromium executable available")
+        with playwright.chromium.launch(executable_path=str(executable), headless=True) as browser:
+            page = browser.new_page(offline=True)
+            page.set_content(f"""
+                <main>
+                    <form>{controls.format(form="other")}</form>
+                    <form data-thread-find-composer data-composer-placement>
+                        {controls.format(form="thread")}
+                    </form>
+                </main>
+            """)
+            for selector, expected_id in (
+                (selectors.COMPOSER_SELECTOR, "thread-composer"),
+                (selectors.SEND_BUTTON_SELECTOR, "thread-send"),
+                (selectors.STOP_BUTTON_SELECTOR, "thread-stop"),
+            ):
+                matches = page.evaluate(
+                    "selector => Array.from(document.querySelectorAll(selector), node => node.id)",
+                    selector,
+                )
+                assert matches == [expected_id]
 
 
 def test_send_button_selector_targets_the_composer_form_submit_button() -> None:
