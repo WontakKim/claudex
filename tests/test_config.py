@@ -10,6 +10,7 @@ import pytest
 
 from claudex.config import (
     BUILTIN_ROUTE_PROVIDERS,
+    SETTINGS_KEYS,
     AnthropicCompatibleProvider,
     ConfigError,
     GatewayConfig,
@@ -21,6 +22,12 @@ from claudex.config import (
     parse_route_target,
     update_settings_file,
 )
+
+
+@pytest.fixture(autouse=True)
+def clear_settings_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_name in SETTINGS_KEYS.values():
+        monkeypatch.delenv(env_name, raising=False)
 
 
 def test_max_reasoning_effort_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
