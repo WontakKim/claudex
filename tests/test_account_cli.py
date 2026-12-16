@@ -131,7 +131,7 @@ def _write_broken_settings(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Fake `claude` CLI (PATH-prepended, not in-process) -- silent by default so
 # gateway-output assertions never mistake the child's own output for the
-# gateway's (Step 7).
+# gateway's.
 # ---------------------------------------------------------------------------
 
 from fake_claude import (  # noqa: E402  (shared fixture module in tests/)

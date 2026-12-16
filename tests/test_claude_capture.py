@@ -479,15 +479,21 @@ def test_fail_closed_when_scoped_keychain_item_is_absent(
 def test_fail_closed_when_keychain_read_operationally_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(claude_capture.sys, "platform", "darwin")
     monkeypatch.setenv("USER", "tester")
     backend = _FakeKeychainBackend()
     backend.read_failure = CaptureError("Keychain unavailable")
     monkeypatch.setattr(claude_capture, "default_keychain_backend", lambda: backend)
     config_dir = str(tmp_path / "claude-config")
     Path(config_dir).mkdir()
+    service = claude_keychain.scoped_keychain_service(config_dir)
 
-    with pytest.raises(CaptureError):
+    with pytest.raises(CaptureError, match="Keychain unavailable"):
         claude_capture.capture_from_config_dir(config_dir)
+
+    assert {(call.op, call.service, call.account) for call in backend.calls} == {
+        ("read", service, "tester")
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +722,7 @@ def test_token_sentinels_absent_from_login_argv(
 def test_token_sentinels_absent_from_malformed_credentials_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(claude_capture.sys, "platform", "darwin")
     monkeypatch.setenv("USER", "tester")
     backend = _FakeKeychainBackend()
     config_dir = str(tmp_path / "claude-config")
@@ -725,9 +732,12 @@ def test_token_sentinels_absent_from_malformed_credentials_error(
     backend.store[(service, "tester")] = f"not valid json but contains {secret_sentinel}"
     monkeypatch.setattr(claude_capture, "default_keychain_backend", lambda: backend)
 
-    with pytest.raises(CaptureError) as exc_info:
+    with pytest.raises(CaptureError, match="JSON") as exc_info:
         claude_capture.capture_from_config_dir(config_dir)
 
+    assert {(call.op, call.service, call.account) for call in backend.calls} == {
+        ("read", service, "tester")
+    }
     assert secret_sentinel not in str(exc_info.value)
 
 
@@ -1448,7 +1458,7 @@ def test_keychain_credentials_blob_over_byte_cap_is_rejected(
 
 
 # ---------------------------------------------------------------------------
-# Opt-in real macOS Keychain integration (Step 6)
+# Opt-in real macOS Keychain integration
 # ---------------------------------------------------------------------------
 
 

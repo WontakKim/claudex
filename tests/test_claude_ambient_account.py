@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import time
 import unicodedata
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
-from claudex.claude import ambient_account as ambient_module
 from claudex.claude.accounts import AccountRecord
 from claudex.claude.ambient_account import (
     AmbientAccountProvider,
@@ -596,8 +595,35 @@ def test_duplicate_identity_matches_primary_or_upstream_identity(tmp_path: Path)
     assert is_duplicate_identity(member, [non_match]) is False
 
 
-def test_module_has_no_http_client_refresh_path() -> None:
-    source = inspect.getsource(ambient_module)
+def test_force_refresh_leaves_token_exchange_to_the_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbid_exchange(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("ambient credentials must not be exchanged over HTTP")
 
-    assert "httpx" not in source
-    assert "refreshToken" not in source
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbid_exchange)
+    monkeypatch.setattr(httpx.Client, "send", forbid_exchange)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    _write_identity(tmp_path)
+    identity_file = tmp_path / ".claude.json"
+    identity = identity_file.read_bytes()
+    credentials_file = tmp_path / ".credentials.json"
+    original = b'{"claudeAiOauth":{"accessToken":"access-1","refreshToken":"refresh-1"}}'
+    credentials_file.write_bytes(original)
+    manager = _provider(clock=FakeClock()).auth_manager()
+    assert _run(manager.get_credentials()).access_token == "access-1"
+    assert credentials_file.read_bytes() == original
+
+    expired = b'{"claudeAiOauth":{"accessToken":"expired","refreshToken":"refresh-1","expiresAt":1}}'
+    for stale in (original, expired):
+        credentials_file.write_bytes(stale)
+        with pytest.raises(ClaudeAccountAuthError, match="local Claude Code CLI"):
+            _run(manager.get_credentials(force_refresh=True))
+        assert credentials_file.read_bytes() == stale
+        assert identity_file.read_bytes() == identity
+
+    rotated = b'{"claudeAiOauth":{"accessToken":"access-2","refreshToken":"refresh-2"}}'
+    credentials_file.write_bytes(rotated)
+    assert _run(manager.get_credentials(force_refresh=True)).access_token == "access-2"
+    assert credentials_file.read_bytes() == rotated
+    assert identity_file.read_bytes() == identity

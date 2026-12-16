@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import json
 import os
 import re
 import sys
@@ -209,6 +210,8 @@ def test_duplicate_confirm_replace_updates_in_place(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original = _register_fixture_account()
+    credentials_path = paths.accounts_dir("claude") / original.id / "credentials.json"
+    assert json.loads(credentials_path.read_text())["claudeAiOauth"]["accessToken"] == "old-token"
 
     async def drive(session: ClaudeLoginSession) -> None:
         await _wait_until(lambda: session.status()["status"] == "awaiting-replace")
@@ -226,6 +229,7 @@ def test_duplicate_confirm_replace_updates_in_place(
     assert record.id == original.id
     assert record.state == "ready"
     assert record.last_authenticated_at >= original.last_authenticated_at
+    assert json.loads(credentials_path.read_text())["claudeAiOauth"]["accessToken"] == "fake-token"
 
 
 def test_duplicate_confirm_replace_rejects_a_mismatched_target(
