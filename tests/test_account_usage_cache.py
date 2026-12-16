@@ -48,6 +48,8 @@ class FakeFetch:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.active_calls = 0
+        self.max_active_calls = 0
         self.responses: dict[str, list[tuple[Any, float | None] | BaseException]] = {}
 
     def queue(self, account_id: str, result: Any, retry_after: float | None = None) -> None:
@@ -58,11 +60,16 @@ class FakeFetch:
 
     async def __call__(self, account_id: str) -> tuple[dict[str, Any], float | None]:
         self.calls.append(account_id)
-        await asyncio.sleep(0)
-        queued = self.responses[account_id].pop(0)
-        if isinstance(queued, BaseException):
-            raise queued
-        return queued
+        self.active_calls += 1
+        self.max_active_calls = max(self.max_active_calls, self.active_calls)
+        try:
+            await asyncio.sleep(0)
+            queued = self.responses[account_id].pop(0)
+            if isinstance(queued, BaseException):
+                raise queued
+            return queued
+        finally:
+            self.active_calls -= 1
 
 
 def _cache(fetch: FakeFetch, clock: FakeClock, **kwargs: Any) -> ClaudeAccountUsageCache:
@@ -107,7 +114,24 @@ def test_upstream_fetches_are_serialized_in_request_order() -> None:
     results = asyncio.run(cache.get(["a", "b", "c"]))
 
     assert fetch.calls == ["a", "b", "c"]
+    assert fetch.max_active_calls == 1
     assert set(results) == {"a", "b", "c"}
+
+
+def test_upstream_fetches_do_not_overlap_across_requests() -> None:
+    fetch = FakeFetch()
+    fetch.queue("a", _ok("a"))
+    fetch.queue("b", _ok("b"))
+    cache = _cache(fetch, FakeClock())
+
+    async def request_both() -> None:
+        async with asyncio.timeout(5):
+            first, second = await asyncio.gather(cache.get(["a"]), cache.get(["b"]))
+        assert first["a"] == _ok("a")
+        assert second["b"] == _ok("b")
+
+    asyncio.run(request_both())
+    assert fetch.max_active_calls == 1
 
 
 def test_retry_after_cooldown_blocks_other_accounts_and_serves_stale() -> None:

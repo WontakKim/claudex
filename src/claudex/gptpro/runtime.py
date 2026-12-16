@@ -995,9 +995,9 @@ class AskRuntime:
                 raise GptProAskError("error", browser.PROFILE_IN_USE_MESSAGE)
 
             try:
-                # Cloudflare scores the mismatch between the UA header and
-                # navigator.userAgent, so pin both to one version-consistent
-                # value at context level instead of patching headers per page.
+                # If the probe finds "Headless", prefer a context override so the
+                # User-Agent header and navigator.userAgent agree. If a page still
+                # reports "Headless", try to normalize just its outgoing header.
                 launch_options: dict[str, object] = {"headless": True}
                 try:
                     default_user_agent = await browser.read_chromium_user_agent()

@@ -20,8 +20,7 @@ from claudex.gptpro.conversation import is_conversation_id
 from .models import AskJob, TurnFinished
 from .watchdog import AnswerWatchdog
 
-# Keep the historical logger name so operator greps for these lifecycle
-# lines keep matching after the module split.
+# Keep the package logger name stable for operators' lifecycle log filters.
 logger = logging.getLogger("claudex.gptpro.jobs")
 
 JOB_RETENTION_SECONDS = 24.0 * 60 * 60

@@ -386,16 +386,6 @@ def test_attach_files_dispatches_drop_and_waits_for_settlement(
     assert all(handle.dispose_calls == 1 for handle in page.handles)
 
 
-def test_drop_dispatch_targets_redesigned_composer_form() -> None:
-    drop_js = attachments.DISPATCH_ATTACHMENT_DROP_JS
-
-    assert (
-        "const preferredSelector = 'form[data-chatgpt-composer]'" in drop_js
-    )
-    assert "#thread-bottom-container" not in drop_js
-    assert "const fallbackSelector = 'main'" in drop_js
-
-
 def test_form_replacement_after_baseline_blocks_attachment_drop(
     tmp_path: Path,
 ) -> None:
@@ -471,19 +461,26 @@ def test_upload_receipt_without_composer_chip_does_not_confirm_upload(
 ) -> None:
     attachment = tmp_path / "history.txt"
     attachment.write_text("body", encoding="utf-8")
-    page = _FakePage(states=[_attachment_state()] * 3)
+    page = _FakePage(
+        states=[_attachment_state()] * 3,
+        responses=[_NamedCreateResponse(attachment.name, "file_history")],
+        bindings=[_bound_cards()],
+    )
     clock = _FakeClock()
     monkeypatch.setattr(attachments, "_monotonic", clock.monotonic)
     monkeypatch.setattr(attachments, "_sleep", clock.sleep)
 
-    with pytest.raises(attachments.AttachmentSettleTimeoutError):
+    with pytest.raises(attachments.AttachmentSettleTimeoutError) as raised:
         asyncio.run(
             attachments.attach_files(
                 page, [str(attachment)], timeout_seconds=0.5
             )
         )
 
-    assert page.evaluate_calls
+    assert raised.value.completed_file_create_responses == 1
+    assert raised.value.ready_attachments == 0
+    assert "receipt attribution=complete" in str(raised.value)
+    assert "card binding=unverified" in str(raised.value)
 
 
 def test_completed_upload_waits_for_delayed_ready_chip(
@@ -2511,7 +2508,21 @@ def test_current_card_conflicts_or_failure_never_count_as_partial_success(
     assert all(handle.dispose_calls == 1 for handle in page.handles)
 
 
-def test_standalone_upload_pins_generic_form_before_local_drop(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("forms", "composer_selector"), [
+    pytest.param(
+        '<form id="other"></form><form id="intended"><textarea id="composer"></textarea></form>',
+        "#composer", id="generic",
+    ),
+    pytest.param(
+        '<div id="thread-bottom-container"><form id="other" data-chatgpt-composer></form></div>'
+        '<form id="intended" data-chatgpt-composer>'
+        '<div class="ProseMirror" contenteditable="true" role="textbox"><br></div></form>',
+        attachments.COMPOSER_SELECTOR, id="redesigned",
+    ),
+])
+def test_standalone_upload_pins_composer_form_before_local_drop(
+    tmp_path: Path, forms: str, composer_selector: str,
+) -> None:
     path = tmp_path / "local.txt"
     path.write_text("synthetic", encoding="utf-8")
 
@@ -2528,7 +2539,7 @@ def test_standalone_upload_pins_generic_form_before_local_drop(tmp_path: Path) -
             browser = await playwright.chromium.launch(executable_path=str(executable), headless=True)
             try:
                 page = await browser.new_page()
-                await page.set_content('<main id="fallback"><form id="other"></form><form id="intended"><textarea id="composer"></textarea></form></main>')
+                await page.set_content(f'<main id="fallback">{forms}</main>')
                 await page.evaluate("""() => {
                   window.dropTargets = [];
                   Object.defineProperty(document.querySelector('#intended'), '__reactProps$test', {value: {onDropCapture() {}}});
@@ -2540,7 +2551,7 @@ def test_standalone_upload_pins_generic_form_before_local_drop(tmp_path: Path) -
                   });
                 }""")
                 with pytest.raises(attachments.AttachmentSettleTimeoutError):
-                    await attachments.attach_files(page, [str(path)], composer_selector="#composer", timeout_seconds=0.3)
+                    await attachments.attach_files(page, [str(path)], composer_selector=composer_selector, timeout_seconds=0.3)
                 assert await page.evaluate("window.dropTargets") == ["intended"]
             finally:
                 await browser.close()

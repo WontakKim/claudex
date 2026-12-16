@@ -292,14 +292,14 @@ def _account_email_for(account_id: str) -> str | None:
 
 def _print_account_use_state(account_id: str | None) -> None:
     if account_id is None:
-        print("account use: off (passthrough forwards client credentials)")
+        print("account use: off (no serving account pinned)")
         return
     email = _account_email_for(account_id)
     if email is None:
         print(f"account use: {account_id}")
         print(
             f"warning: account {account_id} is not in the local registry; "
-            "passthrough requests will fail until it is registered or deselected",
+            "select another account or clear the pin with `claudex-gateway account use off`",
             file=sys.stderr,
         )
         return

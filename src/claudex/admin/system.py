@@ -123,11 +123,10 @@ async def _handle_admin_usage(request: Request) -> JSONResponse:
 async def _handle_admin_codex_reset_credit(request: Request) -> JSONResponse:
     """Spend one Codex reset credit — irreversible, so never call it implicitly.
 
-    The admin lock serializes attempts so two clicks cannot both reach the
-    backend, and the redeem key is held until an attempt settles: a request
-    that timed out may or may not have burned the credit, so the retry reuses
-    the key and lets the backend deduplicate instead of spending a second one.
-    The key lives in memory only, so a gateway restart forfeits that guard.
+    The admin lock serializes attempts but does not merge them. A timeout
+    can leave the outcome unknown, so retries reuse the in-memory redeem key
+    until the helper returns status "ok" for a definitive outcome, including
+    a no-op. The next attempt after settlement or restart gets a new key.
     """
     denied = _admin_guard(request) or _require_json_content_type(request)
     if denied is not None:

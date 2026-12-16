@@ -15,9 +15,8 @@ from typing import Any
 # under a different ABI into the live pin map and cold-start counts.
 SCHEMA_VERSION = 2
 
-# Step 5's mandated timings: coalesced observation/capability (and every
-# other ordinary row) write flushes within one second; a pin's last_seen
-# heartbeat is accepted at most once every 60 seconds.
+# Ordinary writes share a one-second debounce by default. The separate
+# last_seen throttle accepts at most one heartbeat per pin every 60 seconds.
 DEFAULT_DEBOUNCE_SECONDS = 1.0
 DEFAULT_PIN_LAST_SEEN_MIN_INTERVAL_SECONDS = 60.0
 DEFAULT_RETRY_BACKOFF_INITIAL_SECONDS = 0.5

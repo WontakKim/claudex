@@ -1,5 +1,5 @@
 """End-to-end integration tests for the balanced router's restart/drain/
-corruption gates (T-17): real temporary `ClaudePoolRuntimeStateStore` SQLite
+corruption gates: real temporary `ClaudePoolRuntimeStateStore` SQLite
 files for persisted-state gates, memory-only stores for response-drain
 ordering, `TestClient` for scenarios that need the full HTTP dispatch stack,
 and a deterministic fake clock (`_FakeClock`, mirroring
@@ -8,16 +8,11 @@ freshness/TTL timing matters.
 
 Restart and corruption scenarios need only one synthetic registered account;
 response-drain migration controls use a second synthetic account. No live
-accounts are needed, unlike the deferred gates in `test_balanced_deferred_gates.py`.
+accounts are needed.
 
-Reservation-aware LRU eviction and restored-cooldown no-repeat-burst
-behavior are intentionally NOT duplicated in this file: both are already
-exercised end-to-end by earlier task tests --
-`test_balanced_router.py::test_migration_reserved_pin_survives_eviction_pressure_and_becomes_evictable_once_resolved`
-(plus its sibling `test_lru_eviction_*` tests) for reservation-aware LRU,
-and
-`test_server.py::test_balanced_restart_restores_the_family_cooldown_without_a_repeat_429_burst`
-for the restored-cooldown case.
+`test_balanced_router.py` covers reservation-aware LRU eviction.
+`test_server.py` checks that restoring a family cooldown prevents a repeat
+429 burst after restart.
 """
 
 from __future__ import annotations
@@ -28,6 +23,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
+from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -166,10 +162,8 @@ _BALANCED_ACCOUNT_UUID = "11111111-2222-3333-4444-555555555555"
 
 
 def _balanced_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Isolate HOME under `tmp_path` and clear the env-lock override, exactly
-    like `test_server.py`'s own helper -- registry/pool state then lives
-    entirely under this test's own `.claudex` directory.
-    """
+    """Keep registry, pool and ambient login reads under the test's HOME."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CLAUDEX_CLAUDE_ACCOUNT_ROUTING", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
@@ -177,8 +171,7 @@ def _balanced_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def _register_balanced_ready_account(
     *, email: str = "balanced@example.com", account_uuid: str | None = _BALANCED_ACCOUNT_UUID
 ) -> str:
-    """Register one ready account carrying a valid T-3 profile fingerprint,
-    so it can activate balanced routing."""
+    """By default the account has the profile identity needed for balanced routing."""
     oauth_account: dict[str, Any] = {"emailAddress": email}
     if account_uuid is not None:
         oauth_account["accountUuid"] = account_uuid
@@ -618,10 +611,8 @@ def test_lifespan_usage_warmup_uses_synthetic_http(
 def test_graceful_restart_preserves_the_same_session_pin_across_two_app_instances(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Design v2 §5.2: a session pinned before a clean process shutdown
-    (`shutdown_preserving_epoch`) is FOLLOWED -- never re-placed -- by a
-    second, independent app instance restoring the same epoch/pin from the
-    on-disk store, and keeps being served without creating a second pin.
+    """After `shutdown_preserving_epoch`, a second app instance restores the
+    same epoch and follows the existing session pin without creating another.
     """
     _balanced_env(monkeypatch, tmp_path)
     _register_balanced_ready_account()
@@ -876,10 +867,8 @@ def test_failed_balanced_restore_recovery_respects_environment_lock(
 def test_mode_exit_rotates_the_epoch_so_a_later_reentry_never_restores_the_old_pin(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Design v2 Step 4/9: an INTENTIONAL `balanced` -> `disabled` exit
-    rotates the epoch (a fresh seed and a wiped pin map), unlike a graceful
-    process shutdown -- a later re-entry starts a brand new epoch whose seed
-    makes even the identical request body hash to a different digest.
+    """Unlike graceful shutdown, disabling balanced routing rotates the epoch
+    and clears the pins. On re-entry the same body hashes to a new digest.
     """
     _balanced_env(monkeypatch, tmp_path)
     _register_balanced_ready_account()
@@ -915,11 +904,8 @@ def test_mode_exit_rotates_the_epoch_so_a_later_reentry_never_restores_the_old_p
 def test_newer_schema_runtime_db_is_refused_at_enable_time_and_left_byte_identical(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Design v2 §5.5: a runtime-state database whose `schema_version` is
-    newer than this build supports is refused (never touched) even when
-    reached through the full enable path -- balanced routing simply fails to
-    activate (a graceful 500, not a crash), and the file's bytes never
-    change.
+    """Enabling balanced routing against a newer `schema_version` returns 500
+    without activating the runtime or changing the database bytes.
     """
     _balanced_env(monkeypatch, tmp_path)
 
@@ -953,11 +939,8 @@ def test_newer_schema_runtime_db_is_refused_at_enable_time_and_left_byte_identic
 def test_abrupt_crash_analog_leaves_the_durably_committed_pin_intact_without_graceful_shutdown(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The full HTTP stack's own durability guarantee, proven without ever
-    invoking the clean-shutdown path: `synchronous=FULL` WAL commits are
-    durable on disk the instant they complete, independent of a graceful
-    `close()` -- a process that dies before its shutdown handler ever runs
-    (kill -9, OOM, ...) still leaves every already-committed pin recoverable.
+    """A second store can recover the HTTP request's pin before shutdown
+    flushes pending writes or checkpoints the WAL.
     """
     _balanced_env(monkeypatch, tmp_path)
     _register_balanced_ready_account()
@@ -965,27 +948,20 @@ def test_abrupt_crash_analog_leaves_the_durably_committed_pin_intact_without_gra
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"id": "msg_1"})
 
-    client = _create_test_client(
+    with _create_test_client(
         monkeypatch, config=GatewayConfig(settings_file=tmp_path / "settings.json"), base_url="http://127.0.0.1:8787"
-    )
-    client.__enter__()  # deliberately never __exit__()'d: this IS the crash
-    runtime = _enable_balanced(client, handler)
-    body = _balanced_body(str(uuid.uuid4()))
-    response = client.post("/v1/messages", json=body)
-    assert response.status_code == 200
-    session_key = derive_session_key(body, runtime.epoch_seed, "default")
-    pinned_account_id = runtime.router.get_pin(session_key.digest).account_id
+    ) as client:
+        runtime = _enable_balanced(client, handler)
+        body = _balanced_body(str(uuid.uuid4()))
+        response = client.post("/v1/messages", json=body)
+        assert response.status_code == 200
+        session_key = derive_session_key(body, runtime.epoch_seed, "default")
+        pinned_account_id = runtime.router.get_pin(session_key.digest).account_id
 
-    # No `shutdown_preserving_epoch`, no WAL checkpoint, no released pool
-    # lease -- the process is gone. Inspect the on-disk store directly, the
-    # way a freshly restarted process would.
-    inspect_store = ClaudePoolRuntimeStateStore.open_(paths.claude_account_pool_runtime_db())
-    try:
-        restore_result = inspect_store.restore(RestoreValidationContext(now_utc=time.time()))
-        assert session_key.digest in restore_result.pins
-        assert restore_result.pins[session_key.digest].account_id == pinned_account_id
-    finally:
-        inspect_store.close()
+        with closing(ClaudePoolRuntimeStateStore.open_(paths.claude_account_pool_runtime_db())) as inspect_store:
+            restore_result = inspect_store.restore(RestoreValidationContext(now_utc=time.time()))
+            assert session_key.digest in restore_result.pins
+            assert restore_result.pins[session_key.digest].account_id == pinned_account_id
 
 
 # ===========================================================================
@@ -1006,68 +982,57 @@ def test_pre_commit_crash_analog_loses_the_never_persisted_pin_and_a_later_reque
     reference to a lost generation.
     """
     db_path = tmp_path / "runtime.sqlite3"
-    store = ClaudePoolRuntimeStateStore.open_(db_path, debounce_seconds=0.0)
-    clock = _FakeClock()
-    router = ClaudeBalancedRouter(balanced_epoch_id=store.balanced_epoch_id, store=store, clock=clock)
-    session_key = SessionKey(digest=b"\x33" * 32, kind="content_hash")
-    candidates = [AccountCandidate(account_id="acct-a", account_incarnation_id="inc-a")]
+    with closing(ClaudePoolRuntimeStateStore.open_(db_path, debounce_seconds=0.0)) as store:
+        clock = _FakeClock()
+        router = ClaudeBalancedRouter(balanced_epoch_id=store.balanced_epoch_id, store=store, clock=clock)
+        session_key = SessionKey(digest=b"\x33" * 32, kind="content_hash")
+        candidates = [AccountCandidate(account_id="acct-a", account_incarnation_id="inc-a")]
 
-    placement = router.place_session(
-        session_key=session_key, model="claude-sonnet-5", candidates=candidates, seed=b"seed"
-    )
-    assert placement.created
-    assert placement.durability_barrier is not None and not placement.durability_barrier.is_resolved
-    # The crash happens right here -- `submit_new_pin_durability` is never
-    # invoked at all.
-
-    fresh_store = ClaudePoolRuntimeStateStore.open_(db_path)
-    try:
-        restore_result = fresh_store.restore(RestoreValidationContext(now_utc=time.time()))
-        assert session_key.digest not in restore_result.pins
-
-        fresh_router = ClaudeBalancedRouter(balanced_epoch_id=fresh_store.balanced_epoch_id, store=fresh_store)
-        fresh_router.restore_from_store(restore_result)
-        assert fresh_router.pin_count() == 0
-
-        replacement = fresh_router.place_session(
+        placement = router.place_session(
             session_key=session_key, model="claude-sonnet-5", candidates=candidates, seed=b"seed"
         )
-        assert replacement.created
-        assert replacement.generation == 0
-    finally:
-        fresh_store.close()
+        assert placement.created
+        assert placement.durability_barrier is not None and not placement.durability_barrier.is_resolved
+
+        with closing(ClaudePoolRuntimeStateStore.open_(db_path)) as fresh_store:
+            restore_result = fresh_store.restore(RestoreValidationContext(now_utc=time.time()))
+            assert session_key.digest not in restore_result.pins
+
+            fresh_router = ClaudeBalancedRouter(balanced_epoch_id=fresh_store.balanced_epoch_id, store=fresh_store)
+            fresh_router.restore_from_store(restore_result)
+            assert fresh_router.pin_count() == 0
+
+            replacement = fresh_router.place_session(
+                session_key=session_key, model="claude-sonnet-5", candidates=candidates, seed=b"seed"
+            )
+            assert replacement.created
+            assert replacement.generation == 0
 
 
 def test_post_commit_crash_analog_retains_the_pin_that_finished_committing_before_the_crash(
     tmp_path: Path,
 ) -> None:
-    """The crash lands strictly AFTER `submit_new_pin_durability`'s durable
-    write has been awaited to completion (§5.3's barrier already resolved
-    with success) -- the row is on disk, so a restart recovers it exactly.
+    """Once the durability barrier resolves successfully, the pin must be
+    recoverable even before the original store closes.
     """
     db_path = tmp_path / "runtime.sqlite3"
-    store = ClaudePoolRuntimeStateStore.open_(db_path, debounce_seconds=0.0)
-    clock = _FakeClock()
-    router = ClaudeBalancedRouter(balanced_epoch_id=store.balanced_epoch_id, store=store, clock=clock)
-    session_key = SessionKey(digest=b"\x22" * 32, kind="content_hash")
-    candidates = [AccountCandidate(account_id="acct-a", account_incarnation_id="inc-a")]
+    with closing(ClaudePoolRuntimeStateStore.open_(db_path, debounce_seconds=0.0)) as store:
+        clock = _FakeClock()
+        router = ClaudeBalancedRouter(balanced_epoch_id=store.balanced_epoch_id, store=store, clock=clock)
+        session_key = SessionKey(digest=b"\x22" * 32, kind="content_hash")
+        candidates = [AccountCandidate(account_id="acct-a", account_incarnation_id="inc-a")]
 
-    placement = router.place_session(
-        session_key=session_key, model="claude-sonnet-5", candidates=candidates, seed=b"seed"
-    )
-    asyncio.run(router.submit_new_pin_durability(session_key.digest))
-    assert placement.durability_barrier is not None and placement.durability_barrier.is_resolved
-    assert router.persistence_degraded is False
-    # The crash happens right here -- after the barrier resolved, before any
-    # graceful `store.close()`.
+        placement = router.place_session(
+            session_key=session_key, model="claude-sonnet-5", candidates=candidates, seed=b"seed"
+        )
+        asyncio.run(router.submit_new_pin_durability(session_key.digest))
+        assert placement.durability_barrier is not None and placement.durability_barrier.is_resolved
+        assert router.persistence_degraded is False
 
-    fresh_store = ClaudePoolRuntimeStateStore.open_(db_path)
-    try:
-        restore_result = fresh_store.restore(RestoreValidationContext(now_utc=time.time()))
-        assert session_key.digest in restore_result.pins
-        assert restore_result.pins[session_key.digest].account_id == "acct-a"
-    finally:
-        fresh_store.close()
+        with closing(ClaudePoolRuntimeStateStore.open_(db_path)) as fresh_store:
+            restore_result = fresh_store.restore(RestoreValidationContext(now_utc=time.time()))
+            assert session_key.digest in restore_result.pins
+            assert restore_result.pins[session_key.digest].account_id == "acct-a"
 
 
 # ===========================================================================
@@ -1547,11 +1512,9 @@ def test_pin_cooldown_query_refreshes_profile_after_durability_wait(
 
 
 def test_restored_capability_evidence_is_invalidated_by_a_changed_incarnation_id(tmp_path: Path) -> None:
-    """§5.5's restore backstop is enforced LAZILY, at query time, against the
-    live candidate the caller supplies (same pattern pins rely on): a
-    capability row restored from disk for an old incarnation must never be
-    trusted for a NEW incarnation of the same `account_id` -- e.g. the
-    account was removed and re-added while the process was down.
+    """Check the live incarnation at query time: removing and re-adding an
+    account while offline invalidates its restored capability evidence even
+    if the `account_id` is unchanged.
     """
     db_path = tmp_path / "runtime.sqlite3"
     store = ClaudePoolRuntimeStateStore.open_(db_path, debounce_seconds=0.0)
@@ -1706,12 +1669,9 @@ def test_persistence_degrades_under_transient_failures_but_recovers_and_durably_
 def test_disable_while_streaming_drains_the_in_flight_stream_before_epoch_rotation_invalidates_pins(
     tmp_path: Path,
 ) -> None:
-    """`ClaudeBalancedRuntime.exit_mode`'s documented sequence (Step 4/9):
-    mark draining, drain in-flight requests, THEN rotate the epoch, THEN
-    publish. An admin `disabled` transition arriving while an SSE stream is
-    still relaying bytes (`begin_request` still holding a slot open) must
-    not invalidate that stream's pin or rotate the epoch until the stream
-    finishes.
+    """`ClaudeBalancedRuntime.exit_mode` must drain the slot held by an SSE
+    stream before rotating the epoch, invalidating its pin and publishing
+    the new mode.
     """
     from claudex.claude.accounts import AccountRecord
 

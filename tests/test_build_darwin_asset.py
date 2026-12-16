@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib.metadata
 import json
@@ -71,32 +72,39 @@ def test_darwin_asset_script_installs_default_dependencies_and_checks_architectu
     assert 'lipo "${native_file}" -verify_arch arm64' in script
 
 
-def test_darwin_asset_smoke_starts_bundled_mcp_and_playwright_driver() -> None:
-    script = (_REPOSITORY_ROOT / "scripts" / "build-darwin-asset.sh").read_text(
-        encoding="utf-8"
-    )
+def test_darwin_asset_smoke_uses_staged_python_without_user_packages(tmp_path: Path) -> None:
+    root, environment = _asset_fixture(tmp_path, "Darwin")
+    result = _run_asset_fixture(root, environment)
+    assert result.returncode == 0, result.stdout + result.stderr
 
-    assert "from claudex.mcp_tools import build_gptpro_server" in script
-    assert "build_gptpro_server(None)" in script
-    assert "async_playwright().start()" in script
-    assert '"${STAGE}/python/bin/python3"' in script
-    assert "PYTHONNOUSERSITE=1" in script
+    smoke = next(event for event in _build_events(environment) if event.get("runtime") == ["-"])
+    assert Path(smoke["executable"]) == root / "build/stage/python/bin/python3"
+    assert smoke["environment"]["PYTHONNOUSERSITE"] == "1"
 
 
-@pytest.mark.parametrize(
-    "runner", [None, "ubuntu-24.04-arm", "common-platform-arm", "[self-hosted, Linux, ARM64]"]
-)
-def test_release_workflow_uses_frozen_dependencies_and_asset_builder(runner: str | None) -> None:
+@pytest.mark.parametrize("job", ["linux-tests", "release"])
+def test_release_workflow_declares_frozen_commands_per_job(job: str) -> None:
     workflow = (_REPOSITORY_ROOT / ".github" / "workflows" / "release.yml").read_text(
         encoding="utf-8"
     )
-    if runner is not None:
-        workflow = re.sub(r"runs-on:.*", f"runs-on: {runner}", workflow)
+    # Inspect literal run steps, not runner labels or GitHub Actions expressions.
+    body = workflow.partition(f"\n  {job}:")[2]
+    job_source = re.split(r"^  \S", body, maxsplit=1, flags=re.MULTILINE)[0]
+    steps = job_source.partition("\n    steps:")[2]
+    runs = re.findall(
+        r"^ {6}(?:- |  )run: (.*(?:\n(?: {10}.*|$))*)", steps, re.MULTILINE
+    )
+    commands = {
+        " ".join(line.partition("#")[0].split())
+        for run in runs
+        for line in run.splitlines()
+    }
 
-    assert "uv sync --frozen" in workflow
-    assert "uv run --frozen pytest" in workflow
-    assert "./scripts/build-darwin-asset.sh" in workflow
-    assert "--extra" not in workflow
+    assert "uv sync --frozen" in commands
+    assert "uv run --frozen pytest" in commands
+    if job == "release":
+        assert "./scripts/build-darwin-asset.sh" in commands
+    assert not any("--extra" in command or "--all-extras" in command for command in commands)
 
 
 def test_release_version_matches_lock_and_installed_metadata() -> None:
@@ -141,21 +149,36 @@ def test_gptpro_setup_documents_both_installations() -> None:
     )
 
 
-def test_gptpro_copy_describes_default_dependencies() -> None:
-    browser_source = (
-        _REPOSITORY_ROOT / "src" / "claudex" / "gptpro" / "browser.py"
-    ).read_text(encoding="utf-8")
-    login_source = (
-        _REPOSITORY_ROOT / "src" / "claudex" / "gptpro" / "login_session.py"
-    ).read_text(encoding="utf-8")
+def test_gptpro_copy_describes_default_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
+    from claudex.gptpro import browser
+
+    monkeypatch.setitem(sys.modules, "playwright.async_api", None)
+    with pytest.raises(browser.GptProDependencyError) as error:
+        asyncio.run(browser._start_playwright())
+    message = str(error.value)
+    assert "uv sync" in message and "source checkout" in message
+    assert "release tarball" in message
+    assert "--extra" not in message
+
     dashboard = (
         _REPOSITORY_ROOT / "src" / "claudex" / "dashboard" / "dashboard.html"
     ).read_text(encoding="utf-8")
+    markup = re.sub(r"<!--.*?-->", "", dashboard, flags=re.DOTALL)
+    card = markup.split('id="gptpro-session-card"', 1)[1].split("</section>", 1)[0]
+    assert "browser profile" in card
+    assert "browser dependencies" in card
 
-    assert "`uv sync` in a source checkout" in browser_source
-    assert "Raised when the Playwright dependency is unavailable." in browser_source
-    assert "without importing Playwright into the daemon" in login_source
-    assert "browser profile, and browser dependencies." in dashboard
+
+def test_gptpro_login_session_import_does_not_load_playwright() -> None:
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; import claudex.gptpro.login_session; assert 'playwright' not in sys.modules",
+        ],
+        cwd=_REPOSITORY_ROOT,
+        check=True,
+        timeout=10,
+    )
 
 
 _ARM64 = 0x0100000C
@@ -296,20 +319,34 @@ def _asset_fixture(
     (runtime / "lib").mkdir()
     (runtime / "lib" / "runtime.dylib").write_bytes(_thin_macho())
     if host == "Darwin":
+        # Run the builder's smoke program without host site packages or a real driver.
         _write_executable(
             runtime / "bin" / "python3",
-            f"#!{sys.executable}\n" + '''import json, os, sys
+            f"#!{sys.executable} -S\n" + '''import json, os, sys
+if sys.argv[1:] == ["-"]:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    build_server = Mock()
+    driver = SimpleNamespace(chromium=SimpleNamespace(executable_path="fixture"), stop=AsyncMock())
+    start = AsyncMock(return_value=driver)
+    sys.modules["claudex.mcp_tools"] = SimpleNamespace(build_gptpro_server=build_server)
+    sys.modules["playwright.async_api"] = SimpleNamespace(
+        async_playwright=lambda: SimpleNamespace(start=start)
+    )
+    exec(sys.stdin.read(), {"__name__": "__main__"})
+    build_server.assert_called_once_with(None)
+    start.assert_awaited_once_with()
+    driver.stop.assert_awaited_once_with()
+
 with open(os.environ["BUILD_LOG"], "a") as log:
-    log.write(json.dumps({"runtime": sys.argv[1:], "environment": {
+    log.write(json.dumps({"runtime": sys.argv[1:], "executable": sys.argv[0], "environment": {
         key: os.environ[key] for key in (
             "HOME", "PYTHONPATH", "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE",
             "CLAUDEX_PORT", "PLAYWRIGHT_NODEJS_PATH",
         ) if key in os.environ
     }}) + "\\n")
 if sys.argv[1:] == ["-"]:
-    source = sys.stdin.read()
-    assert "build_gptpro_server(None)" in source
-    assert "async_playwright().start()" in source
     raise SystemExit(int(os.environ.get("RUNTIME_EXIT", "0")))
 print(os.environ.get("USAGE_OUTPUT", "usage: claudex-gateway"), file=sys.stderr)
 raise SystemExit(int(os.environ.get("USAGE_EXIT", "2")))

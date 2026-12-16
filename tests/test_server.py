@@ -38,7 +38,7 @@ from claudex.claude import accounts as claude_accounts
 from claudex.claude.account_usage_cache import ClaudeAccountUsageCache
 from claudex.claude.auth import CLAUDE_TOKEN_URL
 from claudex.balanced.polling import ClaudeUsagePollCoordinator, UsagePollAccount
-from claudex.balanced.router import ClaudeBalancedRouter
+from claudex.balanced.router import CAPABILITY_CLASSIFIER_VERSION, ClaudeBalancedRouter
 from claudex.balanced.runtime import ClaudeBalancedRuntime
 from claudex.balanced.selection import derive_session_key
 from claudex.balanced.state_model import RestoreValidationContext
@@ -250,12 +250,8 @@ def _create_test_client(
     custom_client: type | None = FakeOpenAICompatibleClient,
     base_url: str = "http://testserver",
 ) -> TestClient:
-    # T-9's lifespan acquires the process-lifetime claude account pool lease
-    # (paths.runtime_dir() == Path.home() / ".claudex") for every routing
-    # mode, so a naive lifespan test run against the REAL HOME would contend
-    # with a live claudex-gateway daemon holding that lock (G-6). Isolate
-    # HOME to this test's own tmp_path before the lifespan ever runs, unless
-    # the caller already isolated it to somewhere else first.
+    # Every routing mode takes the pool lease under HOME. Isolate it from
+    # any running daemon without overriding a caller's temporary HOME.
     if Path.home() == _REAL_HOME:
         monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(server, "CodexAuthManager", codex_auth)
@@ -1062,8 +1058,7 @@ def _gateway(
     codex_supports_fast_tier: bool = False,
 ) -> tuple[TestClient, StubCodexClient]:
     app = server.create_app(config)
-    # The lifespan requires real Codex credentials, so set the state directly
-    # instead of entering the TestClient context manager.
+    # Skip lifespan startup so its provider clients do not replace the test doubles.
     app.state.config = config
     app.state.compaction_last_reroute = None
     app.state.compaction_reroute_sequence = 0
@@ -1845,7 +1840,7 @@ class TestAdminClaudeAccountsApi:
 
 # ---------------------------------------------------------------------------
 # Claude account pool lease: acquired at lifespan startup and held for the
-# process lifetime, regardless of routing mode (T-9)
+# process lifetime, regardless of routing mode
 # ---------------------------------------------------------------------------
 
 
@@ -1890,7 +1885,7 @@ def test_lifespan_raises_the_pinned_message_when_the_pool_lock_is_contended(
 
 # ---------------------------------------------------------------------------
 # Balanced routing lifecycle: transactional mode changes, restart-preserving
-# shutdown, fail-closed dispatch (T-10)
+# shutdown, fail-closed dispatch
 # ---------------------------------------------------------------------------
 
 _BALANCED_ACCOUNT_UUID = "11111111-2222-3333-4444-555555555555"
@@ -1907,18 +1902,16 @@ def _balanced_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def _register_balanced_ready_account(
     *, email: str = "balanced@example.com", account_uuid: str | None = _BALANCED_ACCOUNT_UUID
 ) -> str:
-    """Register one ready account. With the default canonical `account_uuid`, it
-    carries a valid T-3 profile fingerprint and can enable balanced routing; a
-    caller after `account_uuid=None` (or any non-UUID string, e.g.
-    `_register_serving_account`'s own default) gets one that cannot.
+    """Register a ready account with a valid profile fingerprint by default.
+
+    Pass `None` or a non-UUID string to exercise rejection by balanced routing.
     """
     return _register_serving_account(email=email, account_uuid=account_uuid)
 
 
 class TestBalancedRoutingEnable:
-    """PUT .../pool/routing {"mode": "balanced"} -- prepares the complete runtime
-    (store, epoch, router, T-3 fingerprint verification) while the old mode keeps
-    serving, and persists settings only once every check passes (T-10 Steps 1-7).
+    """Enabling balanced routing must prepare the runtime and verify account
+    fingerprints before persisting the mode. The old mode serves until publication.
     """
 
     def test_put_balanced_enables_with_valid_fingerprints(
@@ -1959,8 +1952,7 @@ class TestBalancedRoutingEnable:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         _balanced_env(monkeypatch, tmp_path)
-        # The default account_uuid ("serving-account-uuid") is not a UUID, so
-        # this account carries no T-3 profile fingerprint.
+        # Fingerprinting requires a valid UUID in the profile's `accountUuid` field.
         _register_balanced_ready_account(account_uuid="serving-account-uuid")
         settings_file = tmp_path / "settings.json"
         config = GatewayConfig(settings_file=settings_file)
@@ -2098,11 +2090,8 @@ class TestBalancedRoutingEnable:
 
 
 class TestBalancedRoutingExit:
-    """Intentional balanced -> fallback/disabled exit (T-10 Step 8): drains
-    in-flight dispatch, persists+publishes the target mode, invalidates the
-    current epoch's pins, and starts a fresh epoch on any later re-entry --
-    contrast `test_graceful_shutdown_preserves_epoch_and_pin_for_restart`
-    below, where a process shutdown preserves that very same state instead.
+    """Both exit and shutdown drain requests, but only an intentional exit
+    changes modes. Re-entry must not restore the exited epoch's pins.
     """
 
     def test_exit_drains_persists_invalidates_pins_and_reentry_gets_new_epoch(
@@ -2174,10 +2163,7 @@ class TestBalancedRoutingExit:
             assert reentered.status_code == 200
             assert runtime.status == "active"
             assert runtime.epoch_id != epoch_id_1
-            # T-22 (fix for gap G-7): the admin re-entry path durably mints its
-            # OWN fresh epoch, independent of the one `exit_mode` already
-            # rotated to above -- it never simply reuses whatever the store
-            # happens to hold.
+            # Admin re-entry must create its own epoch even if exit already rotated it.
             assert runtime.epoch_id != epoch_id_after_exit
             assert runtime.router is not None
             assert runtime.router.pin_count() == 0
@@ -2185,11 +2171,8 @@ class TestBalancedRoutingExit:
     def test_exit_persistence_failure_aborts_and_leaves_epoch_and_pins_intact(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Crash contract (T-20, fix for gap G-3): a settings-persistence
-        failure during exit must abort BEFORE anything balanced-only is
-        touched -- the PUT returns 500, the runtime resumes "active", and
-        the epoch id and its durable pins are exactly as they were, still
-        serving requests under balanced with the same pins.
+        """Until settings are persisted, an exit can abort without losing the
+        active epoch or its durable pins.
         """
         _balanced_env(monkeypatch, tmp_path)
         account_id = _register_balanced_ready_account()
@@ -2253,11 +2236,8 @@ class TestBalancedRoutingExit:
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Crash contract (T-20, fix for gap G-3): once `persist()` has
-        already committed the target mode, a subsequent epoch-rotation
-        failure must NOT roll back to balanced -- the exit still completes
-        under the target mode, with the cleanup failure only surfaced as
-        persistence_degraded.
+        """Once settings commit, a rotation failure must surface as
+        `persistence_degraded` without rolling back the new mode.
         """
         _balanced_env(monkeypatch, tmp_path)
         account_id = _register_balanced_ready_account()
@@ -2306,13 +2286,8 @@ class TestBalancedRoutingExit:
     def test_admin_reenable_after_degraded_exit_rotation_mints_a_fresh_epoch_and_drops_the_old_pin(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Gap G-7(b) regression: `exit_mode`'s own epoch rotation can fail
-        (`persistence_degraded`, exercised above) and leave the runtime DB
-        holding the exited epoch's id/seed and its durable pin. A later admin
-        re-enable must never resurrect that epoch or pin --
-        `prepare_and_publish`'s `entry="admin_enable"` branch durably mints a
-        fresh epoch (wiping pins) before it ever restores from the store,
-        regardless of what the store still contains.
+        """A failed exit rotation can leave the old epoch and pin on disk.
+        Admin re-entry must start a new epoch rather than restore that pin.
         """
         _balanced_env(monkeypatch, tmp_path)
         account_id = _register_balanced_ready_account()
@@ -2354,9 +2329,7 @@ class TestBalancedRoutingExit:
             assert exited.status_code == 200
             assert runtime.status == "disabled"
 
-            # The degraded exit's own rotation never ran -- the runtime DB
-            # still durably holds the "exited" epoch id and its pin, exactly
-            # the resurrection precondition gap G-7(b) describes.
+            # Establish that the old pin is still recoverable before re-entry.
             runtime_db_path = paths.claude_account_pool_runtime_db()
             inspect_store = ClaudePoolRuntimeStateStore.open_(runtime_db_path)
             try:
@@ -2489,11 +2462,8 @@ def test_balanced_request_during_controlled_exit_awaits_and_serves_under_target_
 def test_balanced_graceful_shutdown_preserves_epoch_and_pin_for_restart(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Step 9: two lifespan-backed app instances over the same pool directory.
-    Closing the first (settings still "balanced") preserves the epoch id, seed,
-    and durable pin for the second's automatic startup restoration -- contrast
-    `TestBalancedRoutingExit`, where an INTENTIONAL exit invalidates that very
-    same state instead.
+    """With balanced routing still configured, the next app instance must
+    recover the same epoch, seed and pin from the shared pool directory.
     """
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("CLAUDEX_CLAUDE_ACCOUNT_ROUTING", raising=False)
@@ -2523,10 +2493,7 @@ def test_balanced_graceful_shutdown_preserves_epoch_and_pin_for_restart(
         assert first_runtime.router is not None
         assert first_runtime.router.pin_count() == 1
 
-    # The first instance's lifespan has shut down (shutdown_preserving_epoch,
-    # then the T-9 lease released) -- a second, independent app instance loads
-    # the SAME settings file and pool directory (HOME unchanged) and restores
-    # them automatically at startup.
+    # The second instance can take the pool lease only after the first shuts down.
     second_config = GatewayConfig.load(settings_file)
     assert second_config.claude_account_routing_mode == "balanced"
     with _create_test_client(
@@ -2548,17 +2515,12 @@ def test_balanced_graceful_shutdown_preserves_epoch_and_pin_for_restart(
 
 
 # ---------------------------------------------------------------------------
-# Balanced serve-path chain runner: commit-at-headers protocol and §6.5
-# exhaustion responses (T-11). The Step 3 fallback-regression guard is every
-# `test_pool_*`/`test_account_passthrough_*` test above, left byte-for-byte
-# unmodified and still green in this same run.
+# Balanced routing fixtures for account selection and upstream requests
 # ---------------------------------------------------------------------------
 
 
 def _register_balanced_accounts(count: int) -> list[tuple[str, str]]:
-    """Register `count` balanced-ready accounts, each with a distinct valid T-3
-    fingerprint and a distinct access token, in registration order.
-    """
+    """Register balanced-ready accounts with distinct profile fingerprints and tokens."""
     accounts = []
     for index in range(count):
         access_token = f"balanced-access-{index}"
@@ -2576,12 +2538,8 @@ _USAGE_PROBE_PATH = "/api/oauth/usage"  # claude_usage._CLAUDE_USAGE_URL's path 
 
 
 def _usage_probe_intercepting_handler(anthropic_handler: Any) -> Any:
-    """Wrap `anthropic_handler` so the T-18 background usage poll driver's own
-    automatic probe (`GET .../api/oauth/usage`) is answered directly with a
-    no-window "ok" envelope, without ever reaching `anthropic_handler` --
-    once balanced routing is active, that driver immediately runs its own
-    warm-up poll in the background, and most tests here only care about
-    `/v1/messages` traffic (call counts, retry/migration sequencing, ...).
+    """Answer automatic usage probes without reporting any windows, so the
+    handler's request counts and retry order reflect only message traffic.
     """
 
     def transport_handler(request: httpx.Request) -> httpx.Response:
@@ -2597,10 +2555,8 @@ def _enable_balanced(
 ) -> Any:
     """Swap in a mock Anthropic transport and enable balanced routing.
 
-    `intercept_usage_probe` (default `True`, T-18) wraps `anthropic_handler`
-    with `_usage_probe_intercepting_handler`; pass `False` for the few tests
-    that deliberately want to observe or control the driver's own automatic
-    probe's HTTP behavior.
+    Pass `intercept_usage_probe=False` to route the driver's automatic usage
+    probes to `anthropic_handler` alongside message requests.
 
     Returns the resulting `ClaudeBalancedRuntime`.
     """
@@ -2644,14 +2600,13 @@ _UNPINNABLE_BODY: dict[str, Any] = {
 
 # ---------------------------------------------------------------------------
 # Durable cooldowns, Fable family gate, capability evidence, removal cleanup
-# (T-12, design v2 §6.4/§5.5/§5.7, adjudication G)
 # ---------------------------------------------------------------------------
 
 
 def _ingest_gate_satisfying_fable_observations(router: ClaudeBalancedRouter, account_id: str) -> None:
-    """Fresh, REAL readings satisfying every non-status/non-family §6.4 gate
-    condition: `fable_weekly` >=99%, `five_hour`/`seven_day` <=70%, all <=15 min
-    old, with a valid future Fable reset."""
+    """Simulate fresh usage readings that isolate exhaustion to Fable's weekly
+    window and supply a future reset for the family cooldown.
+    """
     router.ingest_observation(
         account_id,
         "fable_weekly",
@@ -2669,9 +2624,8 @@ def _ingest_gate_satisfying_fable_observations(router: ClaudeBalancedRouter, acc
 def test_balanced_restart_restores_the_family_cooldown_without_a_repeat_429_burst(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A daemon restart restores durable cooldowns (§5.4/§5.5): the second
-    process instance skips the still-cooling account for its own Fable-family
-    request WITHOUT ever calling upstream again -- no repeat-429 burst.
+    """After restart, a restored Fable cooldown must prevent another upstream
+    message request to the same account.
     """
     _balanced_env(monkeypatch, tmp_path)
     account_id, _access_token = _register_balanced_accounts(1)[0]
@@ -2914,10 +2868,7 @@ def test_pool_status_ignores_invalid_balanced_cooldowns_and_fallback_tracker(
 def test_balanced_account_removal_clears_its_durable_rows_for_that_incarnation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Removing an account while balanced is active runs the router's own
-    removal matrix and deletes every durable row of that incarnation (§5.7) --
-    verified directly against the persisted store after the process shuts down.
-    """
+    """Account removal must survive shutdown across all four kinds of durable state."""
     _balanced_env(monkeypatch, tmp_path)
     account_id, _access_token = _register_balanced_accounts(1)[0]
 
@@ -2939,12 +2890,40 @@ def test_balanced_account_removal_clears_its_durable_rows_for_that_incarnation(
             if record.id == account_id
         )
 
-        # One 429 leaves both a pin (still pointing at the cooling account) and
-        # a durable cooldown row -- both durably written and awaited already.
-        cooling_response = client.post("/v1/messages", json=_balanced_body(_new_session_id()))
+        body = _balanced_body(_new_session_id())
+        cooling_response = client.post("/v1/messages", json=body)
         assert cooling_response.status_code == 429
         assert router.pin_count() == 1
         assert router.account_cooldown_deadline(account_id, now=time.monotonic()) is not None
+
+        # The empty usage probe and the 429 supply neither usage nor eligibility.
+        store = runtime._store
+        assert store is not None
+        fingerprint = server_support._account_profile_fingerprint(client.app.state, account_id)
+        assert fingerprint is not None
+        observed_at = time.time()
+        store.upsert_usage_observation(
+            account_id=account_id, account_incarnation_id=incarnation,
+            account_profile_fingerprint=fingerprint, window="five_hour", used_percent=42.0,
+            reset_identity="session-reset", reset_at_utc=observed_at + 3600,
+            observed_at_utc=observed_at, source="usage_api", high_priority=True,
+        ).wait(timeout=5)
+        store.upsert_capability_evidence(
+            account_id=account_id, account_incarnation_id=incarnation,
+            account_profile_fingerprint=fingerprint, capability_key="fable", state="eligible",
+            evidence_source="probe", classifier_version=CAPABILITY_CLASSIFIER_VERSION,
+            observed_at_utc=observed_at, high_priority=True,
+        ).wait(timeout=5)
+        session_key = derive_session_key(body, runtime.epoch_seed, "fable")
+        assert session_key is not None
+        for row in (
+            store.get_pin(session_key.digest),
+            store.get_cooldown(account_id, "account", ""),
+            store.get_usage_observation(account_id, "five_hour"),
+            store.get_capability_evidence(account_id, "fable"),
+        ):
+            assert row is not None
+            assert row.account_incarnation_id == incarnation
 
         delete_response = client.delete(f"/admin/providers/claude/accounts/{account_id}")
 
@@ -2955,7 +2934,8 @@ def test_balanced_account_removal_clears_its_durable_rows_for_that_incarnation(
     runtime_db_path = paths.claude_account_pool_runtime_db()
     inspect_store = ClaudePoolRuntimeStateStore.open_(runtime_db_path)
     try:
-        restore_result = inspect_store.restore(RestoreValidationContext(now_utc=time.time()))
+        # Validate at the pre-deletion time so expiry cannot stand in for cleanup.
+        restore_result = inspect_store.restore(RestoreValidationContext(now_utc=observed_at))
         assert not any(row.account_incarnation_id == incarnation for row in restore_result.pins.values())
         assert not any(row.account_incarnation_id == incarnation for row in restore_result.cooldowns.values())
         assert not any(
@@ -2974,9 +2954,6 @@ def test_balanced_account_removal_clears_its_durable_rows_for_that_incarnation(
 
 # ---------------------------------------------------------------------------
 # Balanced usage poll coordinator, refresh isolation, mode-safe usage API
-# (T-13): budget/fairness/cooldown/anti-starvation fake-clock unit tests
-# (Step 7), plus HTTP-level balanced/fallback/disabled endpoint tests (Steps
-# 4-6, 8-9).
 # ---------------------------------------------------------------------------
 
 
@@ -3059,7 +3036,7 @@ def _make_usage_poll_coordinator(
 
 
 class TestUsagePollCoordinatorScheduling:
-    """Fake-clock coordinator unit tests (T-13 Step 7): budget enforcement,
+    """Fake-clock coordinator tests: budget enforcement,
     missing-window priority, fairness after failure, global cooldown, manual
     coalescing/rate limiting, and full-sweep progress under manual refreshes.
     """
@@ -3264,10 +3241,8 @@ class TestUsagePollCoordinatorScheduling:
 
 
 class TestBalancedUsageCoordinatorEndpoints:
-    """HTTP-level coverage (T-13 Steps 4-6, 8-9): active balanced usage reads
-    are cache-only and never call upstream, manual refresh returns `queued`
-    without fetching inline, and fallback/disabled mode keeps the pre-existing
-    fetch path/envelope and never surfaces a stranded `queued` indication.
+    """Active balanced routing serves cached usage and queues manual refreshes.
+    Fallback and disabled modes fetch on demand and omit `queued`.
     """
 
     def test_pool_usage_active_balanced_mode_never_calls_upstream(
@@ -3294,9 +3269,7 @@ class TestBalancedUsageCoordinatorEndpoints:
 
         assert response.status_code == 200
         payload = response.json()
-        # T-18: the background driver already warmed this account up with one
-        # automatic poll the moment balanced routing activated -- this
-        # endpoint's OWN read is still cache-only and adds no second call.
+        # Only the driver's warm-up poll may fetch; the endpoint reads the cache.
         assert payload["accounts"][account_id]["status"] == "ok"
         assert payload["accounts"][account_id]["windows"] == {}
         assert payload["accounts"][account_id]["queued"] is False
@@ -3412,9 +3385,7 @@ class TestBalancedUsageCoordinatorEndpoints:
         assert payload["queued"] is True
         assert payload["accounts"][account_id]["queued"] is True
         assert pending is True
-        # T-18: the background driver's own automatic warm-up poll is the
-        # only call recorded -- `?refresh` itself never fetches inline, it
-        # only enqueues the manual refresh the driver will service later.
+        # The driver's warm-up poll accounts for the one fetch, not `?refresh`.
         assert calls == [account_id]
 
     def test_manual_refresh_is_inert_outside_active_balanced_mode(
@@ -3545,11 +3516,7 @@ class TestBalancedUsageCoordinatorEndpoints:
         payload = response.json()
         assert payload["usage_freshness"] == "degraded"
         assert payload["usage_diagnostics"]["persistence_degraded"] is False
-        # T-18: the background driver already made its one automatic warm-up
-        # attempt (the mock transport's no-window "ok" stub, same as every
-        # other `_enable_balanced` caller) -- still "degraded" since it
-        # carried no actual window data, but no longer the pre-driver "never
-        # even tried" baseline of 0.
+        # The warm-up poll counts as a fetch even though it returned no usage windows.
         assert payload["usage_diagnostics"]["coordinator"]["fetched_count"] == 1
 
     def test_pool_status_reports_fresh_usage_freshness_once_every_window_is_recent(
@@ -3595,11 +3562,7 @@ class TestBalancedUsageCoordinatorEndpoints:
     def test_pool_status_reports_partial_usage_freshness_when_a_binding_window_is_missing(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """G-2 regression: `fresh` requires BOTH binding windows (`session`
-        AND `weekly`) present -- an account with only `session` recently
-        observed, and `weekly` never observed, must not count as fresh even
-        though its one observed window is well within the 5-minute bound.
-        """
+        """A recent `session` reading alone is insufficient: `fresh` also requires `weekly`."""
         _balanced_env(monkeypatch, tmp_path)
         account_id = _register_balanced_ready_account()
 
@@ -3636,11 +3599,7 @@ class TestBalancedUsageCoordinatorEndpoints:
     def test_pool_status_reports_partial_usage_freshness_when_fable_weekly_present_but_weekly_missing(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """G-2 regression: `fable_weekly` is a scoped, Fable-only extra
-        window and must never substitute for a missing `weekly` binding
-        window -- an account with a fresh `session` and a fresh
-        `fable_weekly`, but no `weekly`, still does not count as fresh.
-        """
+        """The Fable-only `fable_weekly` window cannot stand in for `weekly`."""
         _balanced_env(monkeypatch, tmp_path)
         account_id = _register_balanced_ready_account()
 
@@ -3676,20 +3635,12 @@ class TestBalancedUsageCoordinatorEndpoints:
 
 
 # ---------------------------------------------------------------------------
-# Usage poll driver (T-18, fix for gap G-1): the background task that
-# actually calls `ClaudeUsagePollCoordinator.run_due_poll` while balanced
-# routing is active -- no production code path ever did before this.
+# Background usage polling while balanced routing is active
 # ---------------------------------------------------------------------------
 
 
 def _wait_until(client: TestClient, predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
-    """Poll `predicate`, giving the app's background event loop another turn
-    (a real `GET /health` round trip) between checks, until it holds or
-    `timeout` elapses. Avoids a fixed real-time `sleep` in the test itself
-    while staying deterministic: a working driver satisfies `predicate`
-    almost immediately, and a genuinely broken/cancelled one fails fast
-    instead of hanging until the timeout.
-    """
+    """Give the app's event loop a turn between checks until success or timeout."""
     deadline = time.monotonic() + timeout
     while not predicate():
         if time.monotonic() >= deadline:
@@ -3754,13 +3705,27 @@ def test_lifespan_usage_warmup_uses_synthetic_http(
     ]
 
 
+def _observe_driver_cancellation_at_close(
+    monkeypatch: pytest.MonkeyPatch, runtime: ClaudeBalancedRuntime
+) -> list[bool]:
+    # The runtime clears its task reference before awaiting cancellation.
+    driver = runtime._usage_poll_driver_task
+    assert driver is not None and not driver.done()
+    store = runtime._store
+    assert store is not None
+    close = store.close
+    cancelled_at_close: list[bool] = []
+
+    def record_and_close() -> None:
+        cancelled_at_close.append(driver.cancelled())
+        close()
+
+    monkeypatch.setattr(store, "close", record_and_close)
+    return cancelled_at_close
+
+
 class TestUsagePollDriver:
-    """T-18 (fix for gap G-1): `ClaudeBalancedRuntime` now actually drives
-    `usage_poll_coordinator.run_due_poll` itself -- automatically once
-    balanced routing activates, cancelled on exit/shutdown strictly before
-    the store closes, and eventually draining a queued manual refresh --
-    instead of leaving the coordinator dormant outside of tests.
-    """
+    """Balanced routing owns automatic polling and the manual refresh queue."""
 
     def test_usage_poll_driver_starts_automatically_and_polls_without_any_manual_call(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -3802,12 +3767,7 @@ class TestUsagePollDriver:
     def test_usage_poll_driver_is_cancelled_by_an_intentional_exit_and_polls_no_further(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Step 2: disabling balanced routing (`exit_mode`) cancels+awaits the
-        driver strictly before the store closes -- no further automatic poll
-        happens afterward, even though a short scheduling budget would
-        otherwise have allowed several more within this test's own
-        wall-clock time.
-        """
+        """Disabling balanced routing must finish cancellation before closing the store."""
         _balanced_env(monkeypatch, tmp_path)
         _register_balanced_accounts(1)
         calls: list[str] = []
@@ -3821,9 +3781,9 @@ class TestUsagePollDriver:
         ) as client:
             runtime = _enable_balanced(client, handler, intercept_usage_probe=False)
             assert runtime.usage_poll_coordinator is not None
-            runtime.usage_poll_coordinator._poll_interval_seconds = 0.01
             _wait_until(client, lambda: len(calls) >= 1)
             assert calls == [_USAGE_PROBE_PATH]
+            cancelled_at_close = _observe_driver_cancellation_at_close(monkeypatch, runtime)
 
             disabled = client.put(
                 "/admin/providers/claude/pool/routing", json={"mode": "disabled"}
@@ -3831,20 +3791,13 @@ class TestUsagePollDriver:
             assert disabled.status_code == 200
             assert runtime.status == "disabled"
             assert runtime._usage_poll_driver_task is None
-
-            # Several more short-budget ticks would fit in this window if the
-            # driver were still running -- none did.
-            client.get("/health")
-            client.get("/health")
+            assert cancelled_at_close and all(cancelled_at_close)
             assert calls == [_USAGE_PROBE_PATH]
 
     def test_usage_poll_driver_is_cancelled_on_lifespan_shutdown_and_polls_no_further(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Step 2: process shutdown (`shutdown_preserving_epoch`) gives the
-        same cancel-before-close guarantee as an intentional exit, via the
-        lifespan's own teardown path instead of an explicit disable.
-        """
+        """Lifespan teardown must also finish cancellation before closing the store."""
         _balanced_env(monkeypatch, tmp_path)
         _register_balanced_accounts(1)
         calls: list[str] = []
@@ -3858,27 +3811,21 @@ class TestUsagePollDriver:
         ) as client:
             runtime = _enable_balanced(client, handler, intercept_usage_probe=False)
             assert runtime.usage_poll_coordinator is not None
-            runtime.usage_poll_coordinator._poll_interval_seconds = 0.01
             _wait_until(client, lambda: len(calls) >= 1)
             assert calls == [_USAGE_PROBE_PATH]
+            cancelled_at_close = _observe_driver_cancellation_at_close(monkeypatch, runtime)
             assert runtime.status == "active"
 
-        # The `with` block's exit ran `shutdown_preserving_epoch` to
-        # completion -- the driver is cancelled+awaited and the store closed
-        # before it returned; no additional automatic poll occurred despite
-        # the short scheduling budget.
         assert runtime.status == "disabled"
         assert runtime._usage_poll_driver_task is None
+        assert cancelled_at_close and all(cancelled_at_close)
         assert calls == [_USAGE_PROBE_PATH]
 
     def test_usage_poll_driver_drains_a_pending_manual_refresh_without_an_extra_upstream_call(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """A manual refresh (T-13 Step 5) never fetches inline -- it is only
-        ever consumed by THIS driver's own next tick, once every automatic
-        candidate has yielded no fetch that tick. Total calls stay exactly
-        one per account attempt: the pre-seed, the automatic poll, and the
-        one deliberate manual-forced poll -- never a redundant extra one.
+        """The driver services a queued refresh once automatic polls are no
+        longer due, with one fetch each for seeding, polling and refreshing.
         """
         _balanced_env(monkeypatch, tmp_path)
         (auto_id, auto_token), (manual_id, manual_token) = _register_balanced_accounts(2)
@@ -3995,7 +3942,7 @@ def test_target_reasoning_policies_apply_across_messages_probe_and_compaction(
         context_window_map={"custom:vendor/model-a": 1},
         reasoning_effort_override="xhigh",
         model_reasoning_effort_map={
-            "custom:vendor/model-a": {"xhigh": "low", "medium": "low"},
+            "custom:vendor/model-a": {"xhigh": "low", "medium": "low", "low": "medium"},
         },
         model_reasoning_summary_map={"custom:vendor/model-a": False},
     )
@@ -4055,7 +4002,7 @@ def test_target_reasoning_policies_apply_across_messages_probe_and_compaction(
     assert ordinary_b["reasoning"] == {"effort": "high", "summary": "auto"}
 
     assert probe_a["model"] == "vendor/model-a"
-    assert probe_a["reasoning"] == {"effort": "low"}
+    assert probe_a["reasoning"] == {"effort": "medium"}
 
     assert compaction_a["model"] == "vendor/model-a"
     assert compaction_a["reasoning"] == {"effort": "low"}
@@ -4150,6 +4097,7 @@ def test_ordered_reasoning_patterns_apply_across_messages_probe_compaction_and_p
                     "^custom:vendor/model-a|other:vendor/model-b": {
                         "xhigh": "low",
                         "medium": "low",
+                        "low": "medium",
                     },
                     "^custom:vendor/.*": {},
                     "custom:vendor/model-b": {"xhigh": "none"},
@@ -4218,7 +4166,7 @@ def test_ordered_reasoning_patterns_apply_across_messages_probe_compaction_and_p
 
     assert host_probe == "custom.invalid"
     assert body_probe["model"] == "vendor/model-a"
-    assert body_probe["reasoning"] == {"effort": "low"}
+    assert body_probe["reasoning"] == {"effort": "medium"}
 
     assert host_compact == "custom.invalid"
     assert body_compact["model"] == "vendor/model-a"

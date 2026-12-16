@@ -3,7 +3,7 @@
 Grok speaks the same Responses API family as the Codex backend, so the Claude
 translation layer is reused wholesale; this module owns only the Grok-side
 wire quirks — the chat-proxy endpoint, its identity headers, and the payload
-fields Grok rejects. Ported from router-for-me/CLIProxyAPI's Grok executor.
+fields Grok rejects.
 """
 
 from __future__ import annotations

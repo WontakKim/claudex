@@ -52,8 +52,8 @@ class GatewayConfig:
     port: int = DEFAULT_PORT
     # Maps a Claude model name (exact or substring, e.g. "haiku") to a target
     # model prefixed with its provider ("codex:gpt-5.6-luna", "kimi:k2.5").
-    # Unmapped models are relayed verbatim to Anthropic, so there is no
-    # default target — the map alone decides what runs where.
+    # Unmapped requests go to Anthropic. The relay replays incompatible
+    # server-tool history as text before selecting credentials.
     model_map: dict[str, str] = field(default_factory=dict)
     # Exact provider-prefixed model targets mapped to context-window overrides.
     context_window_map: dict[str, int] = field(default_factory=dict)
@@ -81,15 +81,12 @@ class GatewayConfig:
     # reroute oversized compaction requests to. None means the feature is
     # disabled — there is no separate "enabled" flag.
     compaction_model: str | None = None
-    # Canonical id of the registered Claude account that serves Anthropic
-    # passthrough traffic. None means passthrough forwards the client's own
-    # credentials untouched — there is no separate "enabled" flag.
+    # Without a serving pin, "disabled" and "fallback" forward client
+    # credentials. "balanced" uses the pool even without a pin.
     claude_account_id: str | None = None
-    # Multi-account routing mode for the managed relay. "disabled" (the
-    # default) serves with the single configured account and relays rate
-    # limits verbatim; "fallback" fails over across registered accounts in
-    # order; "balanced" spreads sessions across the registered pool by
-    # weighted HRW, served through a ClaudeBalancedRuntime.
+    # A pin selects the sole account in "disabled" mode and the preferred
+    # registered account in "fallback". "balanced" assigns sessions by
+    # weighted HRW across eligible accounts, including the optional local login.
     claude_account_routing_mode: str = "disabled"
     # Whether balanced routing includes the local Claude login in its pool.
     claude_account_include_local_login: bool = True

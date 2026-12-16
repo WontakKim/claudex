@@ -11,8 +11,7 @@ import httpx
 import pytest
 
 import claudex.providers.grok_client as grok_module
-from claudex.providers.model_catalog_cache import ModelCatalogCache
-from claudex.providers.grok_auth import GrokAuthError, GrokCredentials
+from claudex.providers.grok_auth import GrokCredentials
 from claudex.providers.grok_client import (
     GROK_MODELS_URL,
     GROK_RESPONSES_URL,
@@ -154,13 +153,7 @@ class _FakeAuthManager:
 
 
 class _FakeClock:
-    """A controllable stand-in for `time.monotonic`, advanced explicitly.
-
-    GrokClient exposes no public clock-injection parameter, so forcing the
-    cache's 900s TTL to expire without a real sleep requires replacing the
-    client's private `_context_windows` cache with one built from this fake
-    clock (see `TestContextWindow._client_with_fake_clock` below).
-    """
+    """A controllable stand-in for `time.monotonic`, advanced explicitly."""
 
     def __init__(self) -> None:
         self._now = 0.0
@@ -349,16 +342,6 @@ class TestContextWindow:
             return httpx.Response(200, json={"object": "list", "data": {"not": "a-list"}})
         raise ValueError(f"unknown malformed-catalog kind: {kind}")
 
-    @staticmethod
-    def _client_with_fake_clock(http_client: httpx.AsyncClient, clock: _FakeClock) -> GrokClient:
-        client = GrokClient(_FakeAuthManager(), http_client)
-        client._context_windows = ModelCatalogCache(
-            client._fetch_context_windows,
-            expected_errors=(GrokAuthError, GrokUpstreamError, httpx.HTTPError),
-            clock=clock,
-        )
-        return client
-
     def test_resolves_exact_id_and_ignores_sibling_field(self) -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
             return self._catalog_response(
@@ -486,10 +469,6 @@ class TestContextWindow:
         "kind", ["non_200", "invalid_json", "missing_data_key", "non_list_data"]
     )
     def test_stale_window_served_after_failed_refresh(self, kind: str) -> None:
-        # A stale-on-structural-error test run immediately after a successful
-        # fetch stays inside the 900s TTL and never exercises a failed
-        # refresh, so a fake clock forces the snapshot past its TTL before
-        # the second lookup, across every structural catalog-failure variant.
         calls = {"n": 0}
 
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -500,10 +479,12 @@ class TestContextWindow:
 
         async def scenario() -> tuple[int | None, int | None]:
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+                client = GrokClient(_FakeAuthManager(), http_client)
                 clock = _FakeClock()
-                client = self._client_with_fake_clock(http_client, clock)
+                client._context_windows._clock = clock
                 first = await client.context_window("grok-4.5")
-                clock.advance(901.0)  # past the cache's 900s TTL
+                assert calls["n"] == 1
+                clock.advance(client._context_windows._ttl_seconds + 1)
                 second = await client.context_window("grok-4.5")
                 return first, second
 

@@ -155,7 +155,6 @@ def test_invalid_messages_nonstream_body_falls_back(invalid_body):
 @pytest.mark.parametrize("protocol", ["responses", "messages"])
 @pytest.mark.parametrize("failure", ["http", "connect", "read"])
 def test_custom_failure_falls_back_once_with_original_request(protocol, failure):
-    from claudex.translate import translate_claude_request_to_codex
     calls = []
     streams = []
     def handler(request):
@@ -169,11 +168,28 @@ def test_custom_failure_falls_back_once_with_original_request(protocol, failure)
         return httpx.Response(200, stream=stream)
     client, source = _custom_gateway(protocol, handler)
     body = _compaction_body("claude-opus", thinking_block=True)
-    expected = translate_claude_request_to_codex(body, "source", None, codex_regex_compat=True)
+    assistant, user = body["messages"]
+    foreign_thinking, reply = assistant["content"]
+    # Only the mapped source can replay the Codex signature.
+    signature = "gAAAAABsynthetic_reasoning-="
+    assistant["content"].insert(1, {**foreign_thinking, "signature": signature})
     response = client.post("/v1/messages", json=body)
     assert response.status_code == 503
     assert len(calls) == len(source.payloads) == 1
-    assert source.payloads[0]["input"] == expected["input"]
+    visible_input = [
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply["text"]}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": user["content"]}]},
+    ]
+    rerouted = json.loads(calls[0].content)
+    assert signature not in json.dumps(rerouted)
+    if protocol == "responses":
+        assert rerouted["input"] == visible_input
+    else:
+        assert rerouted["messages"] == [{"role": "assistant", "content": [reply]}, user]
+    assert source.payloads[0]["input"] == [
+        {"type": "reasoning", "summary": [], "content": None, "encrypted_content": signature},
+        *visible_input,
+    ]
     assert all(stream.closed for stream in streams)
     record = client.app.state.compaction_last_reroute
     assert record["outcome"] == "fallback_mapped"

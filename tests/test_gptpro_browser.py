@@ -12,10 +12,11 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
-from claudex.gptpro import browser
+from claudex.gptpro import browser, login, runtime
 
 
 class _FakeResource:
@@ -753,16 +754,42 @@ time.sleep(60)
             _kill_process_if_alive(processes["descendant"])
 
 
+def test_browser_installation_on_missing_browser_is_allowed_for_login_but_not_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(runtime.session, "session_status", lambda: {"valid": True})
+    missing = RuntimeError("Executable doesn't exist at /missing/chromium")
+    playwright = _FakePlaywright(_FakeChromium(missing))
+    monkeypatch.setattr(browser, "_start_playwright", AsyncMock(return_value=playwright))
+    start_process = AsyncMock(side_effect=OSError("installer blocked"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start_process)
+
+    with pytest.raises(RuntimeError, match="Executable doesn't exist"):
+        asyncio.run(runtime.AskRuntime().ask("question"))
+    start_process.assert_not_called()
+
+    with pytest.raises(login.GptProLoginError) as raised:
+        asyncio.run(login._launch_login_browser(tmp_path / "profile", lambda _: None))
+    assert raised.value.failure == "browser_install_failed"
+    start_process.assert_awaited_once()
+
+
 def test_browser_installation_call_is_scoped_to_login() -> None:
     source_root = Path(__file__).resolve().parents[1] / "src" / "claudex"
     callers: list[str] = []
     for source_path in source_root.rglob("*.py"):
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        installer_names = {"install_chromium"}
+        installer_names.update(
+            node.asname for node in ast.walk(tree)
+            if isinstance(node, ast.alias) and node.name == "install_chromium" and node.asname
+        )
         if any(
             isinstance(node, ast.Call)
             and (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr == "install_chromium"
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "install_chromium")
+                or (isinstance(node.func, ast.Name) and node.func.id in installer_names)
             )
             for node in ast.walk(tree)
         ):

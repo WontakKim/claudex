@@ -192,8 +192,8 @@ def _resolve_identity_field(
     fallback. Presence is decided on the normalized, trimmed value, so a
     whitespace-only entry counts as absent rather than shadowing (or falsely
     conflicting with) the other source. With `reject_conflict`, differing
-    values from both sources fail closed; without it (organizationName, per
-    spec) plain precedence applies."""
+    values from both sources fail closed; without it (organizationName)
+    plain precedence applies."""
     from_oauth_account = _clean_identity_value(
         oauth_account.get(oauth_account_key) if oauth_account else None
     )

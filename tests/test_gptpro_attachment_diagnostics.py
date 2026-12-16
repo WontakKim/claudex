@@ -395,7 +395,9 @@ def test_failure_accessor_is_not_read_for_other_events_unrelated_requests_or_aft
             raise RuntimeError("private unexpected access")
 
     page = _Page()
-    observer = AttachmentDiagnosticObserver(page, file_sizes=(1,), timeout_seconds=1)
+    observer = AttachmentDiagnosticObserver(
+        page, file_sizes=(1,), timeout_seconds=1, clock=lambda: 0.0,
+    )
     observer.install()
     request = Request()
     page.emit("request", request)

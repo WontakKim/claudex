@@ -438,12 +438,21 @@ def test_picker_runtime_enter_and_options_stage_exact_clean_targets(
     assert staging["mapping"] == {"sonnet": "codex:existing-model"}
     assert staging["counts"] == {"wired": 0, "rewired": 0, "unwired": 0}
     assert staging["isDirty"] is False
+    assert dashboard_runtime_result["picker"]["optionClick"] == {
+        "addedTargets": [f'{names["connectedName"]}:late:model:variant'],
+        "closed": True,
+        "mapping": {"sonnet": "codex:existing-model"},
+        "counts": {"wired": 0, "rewired": 0, "unwired": 0},
+        "isDirty": False,
+    }
 
 
+@pytest.mark.parametrize("target_height", [0, 72], ids=["unmeasurable", "tall-node"])
 def test_picker_runtime_stages_contextual_targets_at_transformed_y(
-    dashboard_runtime_result: dict[str, Any],
+    dashboard_runtime_result: dict[str, Any], target_height: int,
 ) -> None:
-    contextual = dashboard_runtime_result["picker"]["contextual"]
+    cases = dashboard_runtime_result["picker"]["contextual"]
+    contextual = next(case for case in cases if case["targetHeight"] == target_height)
     names = dashboard_runtime_result["names"]
 
     # clientY 320 with pan.y 20 and zoom 2 lands at graph y 150; the live
@@ -453,11 +462,14 @@ def test_picker_runtime_stages_contextual_targets_at_transformed_y(
         {"id": "codex:existing-model", "y": 28},
         {"id": f'{names["connectedName"]}:manual-at-y', "y": 150},
     ]
-    # A second node at graph y 155 collides with 150 and is nudged one node
-    # height clear of it; default stacking never moves.
+    # The second click maps to y 155. Only the new node should move down
+    # to clear the occupied lane, even when the target has no layout box.
     assert contextual["dblclickEntry"] == "dblclick"
-    assert contextual["secondId"] == f'{names["connectedName"]}:manual-second-y'
-    assert contextual["secondY"] == 203
+    *preserved, added = contextual["second"]
+    assert preserved == contextual["first"]
+    assert added["id"] == f'{names["connectedName"]}:manual-second-y'
+    assert added["y"] > 155
+    assert added["y"] - preserved[-1]["y"] >= target_height
 
 
 def test_picker_runtime_excludes_nodes_and_right_button_pan(
@@ -562,8 +574,7 @@ def test_quick_add_geometry_keeps_distinct_eight_pixel_values() -> None:
     # own bottom padding is a separate 8px.
     assert "#node-add{position:absolute;right:10px;bottom:10px;" in DASHBOARD_CSS
     assert ".addpick{position:fixed;" in DASHBOARD_CSS
-    # .addpick sets author display:flex, which outranks the UA [hidden] rule;
-    # without this companion rule the chooser renders on load (browser-verified).
+    # The chooser's display:flex can override the browser's default [hidden] rule.
     assert ".addpick[hidden]{display:none}" in DASHBOARD_CSS
     assert ".addpick-foot{margin:0;padding:7px 10px 8px;" in DASHBOARD_CSS
     assert "var PICKER_GAP=8" in DASHBOARD_JAVASCRIPT
@@ -576,11 +587,8 @@ def test_quick_add_geometry_keeps_distinct_eight_pixel_values() -> None:
 def test_quick_add_gap_anchors_on_the_actual_layout_box(
     dashboard_runtime_result: dict[str, Any],
 ) -> None:
-    # Real layout paints fractional box heights while offsetHeight reports a
-    # rounded integer (248.5 -> 249). Anchoring the chooser bottom on the
-    # rounded integer compounds rounding into an 8.5px gap; placement must
-    # use the actual layout box so the external gap stays exactly PICKER_GAP
-    # (browser-measured at 760px, light and dark).
+    # The harness supplies a 248.5px layout box and a rounded offsetHeight
+    # of 249. Anchoring on the latter would widen the 8px gap to 8.5px.
     geometry = dashboard_runtime_result["picker"]["fractionalGeometry"]
     assert geometry["gapExactlyEight"] is True
     assert geometry["rightEdgeDelta"] == 0
@@ -1084,6 +1092,22 @@ def test_mcp_runtime_renders_connection_login_and_doctor(
             "hidden": False,
         },
     }
+
+
+def test_bulk_usage_requests_aggregate_but_only_updates_visible_cards(
+    dashboard_runtime_result: dict[str, Any],
+) -> None:
+    requests = dashboard_runtime_result["jfetchRequests"]
+    assert [request["url"] for request in requests if request["url"].startswith("/admin/usage")] == [
+        "/admin/usage"
+    ]
+    usage = dashboard_runtime_result["bulkUsage"]
+    assert usage["hiddenCards"] == ["grok"]
+    assert "kimi" in usage["providerOptions"]
+    assert "grok" not in usage["providerOptions"]
+    for provider in ("claude", "codex", "kimi"):
+        assert "generic usage unavailable" in usage["bodies"][provider]
+    assert usage["bodies"]["grok"] == "previous Grok usage"
 
 
 def test_custom_provider_runtime_excludes_usage_and_credentials(
@@ -2033,6 +2057,41 @@ def test_lockable_save_allows_later_intentional_save_only_after_unlocked_settlem
         assert row["later"]["locked"] is False
 
 
+@pytest.mark.parametrize("outcome", [
+    "refresh-wrong-model", "refresh-wrong-reroute", "refresh-array-reroute", "refresh-wrong-lock",
+    "refresh-missing-model", "refresh-missing-reroute", "refresh-http-envelope",
+])
+def test_dashboard_compaction_409_refresh_failure_stays_locked(
+    dashboard_runtime_result: dict[str, Any], outcome: str,
+) -> None:
+    row = next(row for row in dashboard_runtime_result["lockableSaveStates"]
+               if (row["setting"], row["outcome"]) == ("compaction", outcome))
+    assert len(row["requestsBeforeLater"]) == 2
+    assert row["requestsBeforeLater"][0]["options"]["method"] == "PUT"
+    assert row["requestsBeforeLater"][-1] == {"url": "/admin/settings/compaction", "options": None}
+    assert "LOCKED" in row["refreshPending"]["toast"]
+    for phase in ("refreshPending", "after", "later"):
+        state = row[phase]
+        assert state["live"] == row["initial"]
+        assert state["locked"] is state["cardLocked"] is True
+        assert state["providerDisabled"] is True
+        assert state["selectDisabled"] is state["customDisabled"] is state["buttonDisabled"] is True
+    assert "Could not load current state" in row["after"]["toast"]
+    assert row["requests"] == row["requestsBeforeLater"]
+
+
+def test_dashboard_compaction_409_refresh_accepts_disabled_model_with_reroute_history(
+    dashboard_runtime_result: dict[str, Any],
+) -> None:
+    row = next(row for row in dashboard_runtime_result["lockableSaveStates"]
+               if (row["setting"], row["outcome"]) == ("compaction", "conflict-disabled"))
+    assert row["refreshPending"]["locked"] is True
+    assert row["refreshPending"]["live"] is not None
+    assert row["after"]["live"] is None
+    assert row["after"]["locked"] is row["after"]["selectDisabled"] is False
+    assert row["later"]["live"] == row["laterValue"]
+
+
 @pytest.mark.parametrize("setting", ["compaction", "routing"])
 def test_lockable_save_initial_env_lock_survives_events_and_direct_button_changes(
     dashboard_runtime_result: dict[str, Any], setting: str,
@@ -2094,6 +2153,15 @@ def test_compaction_registered_target_events_and_save_contract(
     assert json.loads(row["disableRequest"]["options"]["body"]) == {"model": None}
     for native in row["native"]:
         assert native["state"]["provider"] == "claude"
+        options = native["state"]["modelOptions"]
+        assert "claude-haiku" not in options
+        assert re.findall(r'<option value="([^"]*)">([^<]*)</option>', options) == [
+            ("disabled", "Disabled"),
+            ("claude-sonnet-5", "claude-sonnet-5 (recommended)"),
+            ("claude-opus-5", "claude-opus-5"),
+            ("claude-fable-5", "claude-fable-5"),
+            ("custom", "Custom"),
+        ]
         assert json.loads(native["request"]["options"]["body"]) == {"model": native["state"]["live"]}
     assert row["native"][-1]["state"]["model"] == "custom"
     assert row["native"][-1]["state"]["input"] == "MyNativeModel"

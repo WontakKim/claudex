@@ -47,9 +47,8 @@ _MANAGED_RELAY_SKIP_REQUEST_HEADERS = _PASSTHROUGH_SKIP_REQUEST_HEADERS | {
     "x-api-key",
 }
 
-# A managed relay's token comes from an OAuth login, so the upstream request
-# must advertise the OAuth beta even when the client authenticated some other
-# way; ported from CLIProxyAPI's Claude-header handling.
+# Kimi and managed Claude requests advertise the OAuth beta even when the
+# client authenticated to the gateway with a local token.
 _OAUTH_BETA = "oauth-2025-04-20"
 
 _STATUS_TO_CLAUDE_ERROR_TYPE = {

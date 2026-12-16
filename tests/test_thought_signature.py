@@ -6,6 +6,7 @@ import re
 
 import pytest
 
+from claudex.translate.claude_to_codex import is_gpt_reasoning_signature
 from claudex.translate.thought_signature import (
     CARRIER_PREFIX,
     CallSignatureCarrier,
@@ -52,6 +53,18 @@ def test_decode_rejects_padded_base64url() -> None:
 def test_decode_rejects_non_alphabet_characters() -> None:
     for body in ("ab+c", "ab/c", "ab.c", "ab c", "ab\nc"):
         assert decode_call_signature_carrier(CARRIER_PREFIX + body) is None
+
+
+def test_decode_rejects_non_urlsafe_spellings_of_a_valid_envelope() -> None:
+    # Both standard Base64 aliases and ignored separators can decode to the same bytes.
+    carrier = _carrier_from_value({"v": 1, "provider": "p", "call_id": "c", "sig": ">>>???"})
+    assert decode_call_signature_carrier(carrier) == CallSignatureCarrier("p", "c", ">>>???")
+    body = carrier.removeprefix(CARRIER_PREFIX)
+    assert "-" in body and "_" in body
+    assert decode_call_signature_carrier(CARRIER_PREFIX + body.replace("-", "+")) is None
+    assert decode_call_signature_carrier(CARRIER_PREFIX + body.replace("_", "/")) is None
+    for separator in (".", " ", "\n"):
+        assert decode_call_signature_carrier(CARRIER_PREFIX + body[:2] + separator + body[2:]) is None
 
 
 def test_decode_rejects_invalid_utf8_payload() -> None:
@@ -176,5 +189,7 @@ def test_prefix_does_not_match_gpt_fernet_signature_regex() -> None:
     carrier = encode_call_signature_carrier("p", "c", "s")
 
     assert carrier is not None
-    assert fernet_signature.fullmatch(CARRIER_PREFIX) is None
-    assert fernet_signature.fullmatch(carrier) is None
+    assert is_gpt_reasoning_signature("gAAAAABabc_123-=")
+    for value in (CARRIER_PREFIX, carrier):
+        assert fernet_signature.fullmatch(value) is None
+        assert not is_gpt_reasoning_signature(value)

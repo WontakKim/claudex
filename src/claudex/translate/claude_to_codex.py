@@ -1,14 +1,15 @@
 """Translate Anthropic Messages API requests into Codex Responses API payloads.
 
-Ported (and trimmed) from CLIProxyAPI's codex/claude request translator:
+Request mappings:
 - system prompt and mid-conversation system messages -> "developer" role input messages
 - text/image/document/tool_use/tool_result/thinking content blocks -> Responses input items
 - Claude tools -> function tools with 64-char-safe names and normalized JSON schemas
 - Anthropic's server-side web_search tool -> the Codex web_search tool
 - thinking.budget_tokens -> reasoning.effort
 
-Content the private Codex backend cannot receive raises TranslationError
-instead of being dropped, so nothing a client sent silently disappears.
+Unsupported document sources raise TranslationError. Translation also filters
+billing attribution from the system prompt and skips thinking blocks with
+foreign reasoning signatures.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ _CLAUDE_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:"
 
 _CLAUDE_WEB_SEARCH_TOOL_TYPES = frozenset({"web_search_20250305", "web_search_20260209"})
 
-# thinking.budget_tokens upper bounds per effort level, mirroring CLIProxyAPI.
+# Inclusive thinking.budget_tokens upper bounds; larger budgets use xhigh.
 _EFFORT_BUDGET_THRESHOLDS = (
     (512, "minimal"),
     (1024, "low"),

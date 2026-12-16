@@ -24,7 +24,6 @@ from claudex.providers.codex_client import (
     CodexClient,
     CodexUpstreamError,
 )
-from claudex.providers.model_catalog_cache import ModelCatalogCache
 
 
 _REAL_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
@@ -181,13 +180,7 @@ async def _collect(client: CodexClient, payload: dict[str, Any]) -> list[dict[st
 
 
 class _FakeClock:
-    """A controllable stand-in for `time.monotonic`, advanced explicitly.
-
-    CodexClient exposes no public clock-injection parameter, so forcing the
-    cache's 900s TTL to expire without a real sleep requires replacing the
-    client's private `_catalog_entries` cache with one built from this fake
-    clock (see `_codex_client_with_fake_clock` below).
-    """
+    """A controllable stand-in for `time.monotonic`, advanced explicitly."""
 
     def __init__(self) -> None:
         self._now = 0.0
@@ -197,16 +190,6 @@ class _FakeClock:
 
     def advance(self, seconds: float) -> None:
         self._now += seconds
-
-
-def _codex_client_with_fake_clock(http_client: httpx.AsyncClient, clock: _FakeClock) -> CodexClient:
-    client = CodexClient(_FakeAuthManager(), http_client)
-    client._catalog_entries = ModelCatalogCache(
-        client._fetch_catalog_entries,
-        expected_errors=(CodexAuthError, CodexUpstreamError, httpx.HTTPError),
-        clock=clock,
-    )
-    return client
 
 
 def _malformed_catalog_response(kind: str) -> httpx.Response:
@@ -521,10 +504,6 @@ def test_non_json_decode_failure_degrades_like_structural_failure() -> None:
     "kind", ["non_200", "invalid_json", "missing_models_key", "non_list_models"]
 )
 def test_codex_stale_window_served_after_failed_refresh(kind: str) -> None:
-    # A stale-on-structural-error test run immediately after a successful
-    # fetch stays inside the 900s TTL and never exercises a failed refresh,
-    # so a fake clock forces the snapshot past its TTL before the second
-    # lookup, across every structural catalog-failure variant.
     calls = {"n": 0}
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -535,10 +514,12 @@ def test_codex_stale_window_served_after_failed_refresh(kind: str) -> None:
 
     async def scenario() -> tuple[int | None, int | None]:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            client = CodexClient(_FakeAuthManager(), http_client)
             clock = _FakeClock()
-            client = _codex_client_with_fake_clock(http_client, clock)
+            client._catalog_entries._clock = clock
             first = await client.context_window("gpt-5.6-sol")
-            clock.advance(901.0)  # past the cache's 900s TTL
+            assert calls["n"] == 1
+            clock.advance(client._catalog_entries._ttl_seconds + 1)
             second = await client.context_window("gpt-5.6-sol")
             return first, second
 

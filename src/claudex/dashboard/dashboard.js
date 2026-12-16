@@ -31,9 +31,7 @@ function routeOf(value){
   return{provider:prefix,model:stripRouteBoundaryWhitespace(value.slice(at+1))};
 }
 function routeValue(provider,model){return provider+":"+model}
-/* Target nodes staged on the board but not wired yet. The board no longer
-   dumps the catalogs, so a brand-new route is authored by placing its node
-   here first and wiring it after. */
+/* Staging a target puts it on the board without changing the draft map. */
 var addedTargets=[];
 /* The single Claude Code → provider map. Source keys are the fixed Claude
    tiers; targets are only what the map references plus staged nodes. */
@@ -692,8 +690,8 @@ function showToast(html,isErr){
   toastTimer=setTimeout(function(){t.remove()},4500);
 }
 /* === Data access and provider status ===================================== */
-/* CLAUDEX_LOCAL_TOKEN lives only in these closure variables for the page's
-   lifetime: never in HTML, URLs, storage, or logs. */
+/* The entered token is page-global, not persisted by the dashboard.
+   Both /admin/ and /health use it; only admin requests can prompt for a retry. */
 var authRequired=false,localToken=null;
 function promptLocalToken(){
   var entered=window.prompt("This gateway requires CLAUDEX_LOCAL_TOKEN authentication.\nEnter the configured local token:");
@@ -1305,7 +1303,8 @@ function applyCompaction(){
     lock:function(){COMP.locked=true},
     render:renderCompaction,
     isFresh:function(g){return g.ok&&g.body&&typeof g.body.env_locked==="boolean"&&
-      "model" in g.body&&"last_reroute" in g.body},
+      (g.body.model===null||typeof g.body.model==="string")&&
+      typeof g.body.last_reroute==="object"&&!Array.isArray(g.body.last_reroute)},
     adopt:function(g){renderCompactionState(g.body)},
     envName:COMP.envName,
     name:"Compaction",
@@ -1777,12 +1776,12 @@ function acctRowHtml(row){
     '<span class="plan-txt">'+esc(planLabel(row.planType))+'</span></div>'+
     '<div class="adetail'+(open?" show":"")+'" data-for="'+attr(row.id)+'">'+acctDetailHtml(row,serving)+'</div>';
 }
-/* Pool-wide usage_freshness (pool/status, balanced mode only — null in every
-   other mode): fresh means every ready account's every window is at most 5
-   minutes old, degraded means persistence is degraded or nothing is within
-   30 minutes, partial is everything between. The manual-refresh button only
-   does anything useful while balanced routing is actually polling, so it
-   shares this chip's visibility. */
+/* Pool-wide usage_freshness is only available in active balanced mode.
+   Degraded means persistence is impaired or there are ready accounts but
+   none has a usage window at most 30 minutes old. Otherwise, fresh requires
+   both session and weekly windows at most 5 minutes old for every ready
+   account; anything else is partial. Manual refresh also requires active
+   polling, so it shares the chip's visibility. */
 var POOL_FRESHNESS_LABEL={fresh:"Usage up to date",partial:"Some usage data delayed",degraded:"Usage data delayed"};
 function renderPoolFreshness(){
   var pill=document.getElementById("pool-fresh-pill");
@@ -2556,9 +2555,9 @@ document.getElementById("tab-status").addEventListener("click",function(ev){
   fetchUsage(btn.dataset.provider);
 });
 /* --- spending a Codex reset credit ---------------------------------------
-   The credit is gone once the gateway forwards the request, so the card's
-   button only arms the dialog: confirming there is the single path that
-   reaches /admin/providers/codex/reset-credit. */
+   A reset spends a credit irreversibly, but the backend can also report a
+   no-op. The card only opens the dialog; confirmation is the single path
+   that reaches /admin/providers/codex/reset-credit. */
 var RESET_OUTCOMES={
   reset:{spent:true,text:"Rate-limit windows reset"},
   // The backend reports these so the card can say why nothing changed.
@@ -2601,7 +2600,7 @@ document.getElementById("reset-confirm").addEventListener("click",function(){
       showToast('<span class="chip chip-err">ERROR</span><span class="lat">'+r.status+
         '</span><br>Reset credit redemption<br><span class="dim">'+esc(b.error||errDetail(b))+"</span>",true);
     }
-    fetchUsage("codex");   // windows and the remaining count both moved
+    fetchUsage("codex");   // Recheck windows and credits even on a no-op or error response.
   }).catch(function(){
     closeResetModal();
     showToast('<span class="chip chip-err">ERROR</span><br>Reset credit redemption'+

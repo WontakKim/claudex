@@ -8,12 +8,10 @@ mint/cleanup, scoped-Keychain capture, identity resolution, and process-group
 teardown semantics are claude_capture's, imported directly so the two flows
 can never drift (same-package reuse, mirrored by the test suite).
 
-Verified against claude 2.1.224 with piped stdio
-(.docs/research/claude-login-piped-stdio.md): the authorize URL is printed to
-stdout (wrapped in an OSC-8 hyperlink, so ESC terminates it), the paste-code
-prompt appears immediately, and completion is signalled solely by the child
-exiting 0 — whether the browser's localhost callback finished the flow or a
-pasted code did is invisible here, by design.
+With piped stdio, claude 2.1.224 prints the authorize URL to stdout in an
+OSC-8 hyperlink and immediately prompts for a code. Only a zero exit status
+signals success, whether the browser's localhost callback or a pasted code
+completed the flow.
 
 States:
     starting → awaiting-browser → completing
@@ -76,8 +74,7 @@ _CONFIRM_TIMEOUT_SECONDS = 300.0
 _OUTPUT_CAP_CHARS = 4096
 _PROCESS_GROUP_GRACE_SECONDS = 5.0
 
-# Spike-verified patterns (claude 2.1.224, piped stdio). The URL is emitted
-# inside an OSC-8 hyperlink, so ESC/BEL terminate it alongside whitespace.
+# OSC-8 hyperlinks delimit the URL with ESC or BEL rather than whitespace.
 _URL_PATTERN = re.compile(r"https://claude\.com/cai/oauth/authorize\?[^\s\x1b\x07]+")
 _CODE_PROMPT_PATTERN = re.compile(r"Paste code here if prompted")
 _DENIAL_PATTERN = re.compile(r"access_denied")
@@ -174,11 +171,9 @@ class ClaudeLoginSession:
     def confirm_replace(self, existing_account_id: str) -> None:
         """Confirm replacing the already-registered duplicate account.
 
-        The caller must name the account being replaced — the id exposed in
-        status() — so a confirmation can never apply to a different record
-        than the one the owner saw. Declining is not a command: the owner
-        cancels the session instead (DELETE), which the duplicate wait
-        already honors.
+        The caller must echo the account id cached for this prompt and shown
+        by status(). This check does not lock the registry row or verify its
+        id at write time. To decline, cancel the session instead (DELETE).
         """
         if self._status != "awaiting-replace":
             raise LoginSessionStateError(
@@ -325,9 +320,9 @@ class ClaudeLoginSession:
 
         Returns the updated record on confirm, or None after setting a
         terminal state (cancelled or timed out — declining IS cancelling).
-        The registry row being replaced is resolved before entering
-        awaiting-replace so status() can name it and confirm_replace can
-        pin the confirmation to it.
+        The session caches the duplicate id for the prompt. After confirmation,
+        the registry looks up the captured email and organization UUID again
+        under its write lock. A removal and re-add can change the matching id.
         """
         self._email = captured.email
         self._existing_account_id = await asyncio.to_thread(

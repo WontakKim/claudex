@@ -1,14 +1,8 @@
 """Tests for the Signal A Claude Code compaction detector and its reroute.
 
-The positive fixtures below are test-local literals copied verbatim from
-`.docs/research/claude-code/compact-detection.md` (the fixed header and the
-fixed `REMINDER: ...` suffix shared by all three compaction variants). They
-are deliberately NOT built by interpolating or concatenating
-`compaction.SIGNAL_A_PREFIX` / `compaction.SIGNAL_A_MARKER`: if the
-production constants and this test module both drifted from the real
-Claude Code contract in the same way, fixtures built from the constants
-would still pass and the mistake would go undetected. Duplicating the
-literal text here means a drift in either file breaks the tests.
+Keep all three prompt variants independent of the detector. Building the
+header or summary instruction from `SIGNAL_A_PREFIX` or `SIGNAL_A_MARKER`
+would hide drift between those constants and Claude Code's prompts.
 """
 
 import copy

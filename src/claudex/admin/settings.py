@@ -282,7 +282,7 @@ _COMPACTION_KEYS = ("model",)
 
 
 def _compaction_payload(config: GatewayConfig, app_state: Any) -> dict[str, Any]:
-    """Pinned {model, env_locked, last_reroute} envelope for /admin/compaction.
+    """Pinned {model, env_locked, last_reroute} envelope for /admin/settings/compaction.
 
     `model` is the raw "<provider>:<id>" value (or None), so a GET/PUT round-trip
     is loss-free. `env_locked` is a plain boolean — true whenever
@@ -728,8 +728,10 @@ async def _handle_admin_claude_serving_put(request: Request) -> JSONResponse:
 
 
 async def _handle_admin_claude_serving_delete(request: Request) -> JSONResponse:
-    """Clear the serving pin: passthrough forwards client credentials again.
+    """Clear the serving pin without changing the routing mode.
 
+    Balanced routing still uses the pool. In other modes, passthrough
+    forwards client credentials when there is no pin.
     A disabled setting is represented by the key's absence, so a JSON null
     is never persisted. Clearing an already-clear pin is a no-op 200.
     """

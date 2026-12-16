@@ -23,17 +23,18 @@ boundaries are covered in [Custom providers](docs/custom-providers.md).
 
 ## Quickstart
 
-Start the gateway (details in [Getting started](docs/getting-started.md)):
+From a source checkout, choose one way to start the gateway (see
+[Getting started](docs/getting-started.md)):
 
-```sh
-uv run claudex-gateway               # background; logs to ~/.claudex/gateway.log
-uv run claudex-gateway --foreground  # attached to the terminal
-uv run claudex-gateway stop
-```
+- **Background:** Run `uv run claudex-gateway`. Logs go to
+  `~/.claudex/gateway.log`. To stop it later, run `uv run claudex-gateway stop`.
+- **Foreground:** Run `uv run claudex-gateway --foreground` instead. Use a
+  second terminal for Claude Code and press `Ctrl+C` in the gateway terminal
+  to stop it.
 
-Run a mapped Claude model on another backend (details in [Model mapping](docs/model-mapping.md)).
-Environment variables apply when the gateway starts, so stop a running gateway
-first:
+To start with [model mapping](docs/model-mapping.md), set `CLAUDEX_MODEL_MAP`
+at launch. If the gateway is already running, stop it before using this
+background start command:
 
 ```sh
 CLAUDEX_MODEL_MAP='{"opus":"codex:gpt-5.6-sol","haiku":"codex:gpt-5.6-luna"}' \

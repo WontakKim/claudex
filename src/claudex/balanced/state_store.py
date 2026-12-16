@@ -90,10 +90,9 @@ logger = logging.getLogger(__name__)
 def _read_schema_version_readonly(path: Path) -> int | None:
     """Read `meta.schema_version` through a read-only connection, or None.
 
-    None covers both "no schema_version row" and "not a readable SQLite
-    database at all" (corrupt file, foreign file, wrong table shape) — every
-    case Step 2 treats as "quarantine and replace". Opened read-only so a
-    refusal path (newer schema) never has the chance to write a byte.
+    A missing or invalid version or an unreadable database returns None,
+    prompting quarantine and replacement only when recovery is enabled.
+    Probe read-only so refusing a newer schema leaves the database untouched.
     """
     uri = path.resolve().as_uri() + "?mode=ro"
     try:
@@ -303,10 +302,9 @@ class ClaudePoolRuntimeStateStore:
     def rotate_epoch(self) -> PendingWrite:
         """Mint a fresh epoch id and seed, and wipe every existing pin.
 
-        Always high priority: a rotated epoch invalidates every pin's
-        session affinity immediately, so this must flush ahead of nothing
-        and be visible to any pin write already in flight (Step 9's causal
-        rule for epoch invalidation).
+        High priority flushes earlier pending writes without waiting for
+        debounce. The epoch barrier prevents older retries from restoring
+        invalidated pins.
         """
         new_epoch_id = str(uuid.uuid4())
         new_seed = secrets.token_bytes(32)
@@ -324,9 +322,8 @@ class ClaudePoolRuntimeStateStore:
     def invalidate_epoch_pins(self) -> PendingWrite:
         """Delete every pin whose `balanced_epoch_id` no longer matches current.
 
-        A standalone cleanup primitive (also the basis `rotate_epoch` builds
-        on): safe to call any time pins may reference a superseded epoch.
-        Always high priority per Step 9's causal rule.
+        Like `rotate_epoch`, this high-priority cleanup establishes an epoch
+        barrier against older pin writes, but it keeps the current seed.
         """
 
         def apply(conn: sqlite3.Connection) -> None:
@@ -399,7 +396,7 @@ class ClaudePoolRuntimeStateStore:
 
         Returns None (no submission at all) when called again for the same
         pin within `pin_last_seen_min_interval_seconds` of the last accepted
-        call — Step 5's 60-second-per-pin throttle.
+        call (60 seconds per pin by default).
         """
         with self._pin_touch_lock:
             now = self._clock()
@@ -687,8 +684,7 @@ class ClaudePoolRuntimeStateStore:
 
         Always high priority; registers an incarnation barrier so a
         still-pending or retrying write for this incarnation can never
-        resurrect a row afterward (Step 9's causal rule for incarnation
-        deletion).
+        resurrect a row afterward.
         """
 
         def apply(conn: sqlite3.Connection) -> None:

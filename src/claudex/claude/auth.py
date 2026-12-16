@@ -1,8 +1,8 @@
 """Claude account credential management for gateway-registered accounts.
 
 The gateway serves Anthropic passthrough traffic with a registered account's
-OAuth tokens (design: `.docs/design/multi-account-pool.md` §3). Each manager
-owns one account directory produced by `claude_accounts.add_account`::
+OAuth tokens. Each manager owns one account directory produced by
+`claude_accounts.add_account`::
 
     accounts/claude/<id>/
     ├── credentials.json      # {"claudeAiOauth": {...}} — the captured

@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
-# Accessible names are localized; composer and send locators match structure only.
-COMPOSER_SELECTOR = (
-    'form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"]'
-    '[role="textbox"]'
-)
-SEND_BUTTON_SELECTOR = 'form[data-chatgpt-composer] button[type="submit"]'
+import json
+
+# Accessible names are localized; composer controls match structure only.
+_COMPOSER_FORMS = ('form[data-chatgpt-composer]', 'form[data-thread-find-composer]')
+
+
+def _in_composer_form(selector: str) -> str:
+    return ', '.join(f'{form} {selector}' for form in _COMPOSER_FORMS)
+
+
+COMPOSER_SELECTOR = _in_composer_form('div.ProseMirror[contenteditable="true"][role="textbox"]')
+SEND_BUTTON_SELECTOR = _in_composer_form('button[type="submit"]')
 MODEL_PICKER_SELECTOR = 'button[data-composer-navigation-target="reasoning"]'
 POWER_SELECTOR = '[role="menuitem"][data-reasoning-slider="true"]'
 # The composer's trailing slot is voice (type=button with a data-state tooltip
 # trigger) when empty, submit when text is present, and stop (type=button without
 # data-state) while streaming. Accessible names are localized; match structure.
-STOP_BUTTON_SELECTOR = (
-    'form[data-chatgpt-composer] '
+STOP_BUTTON_SELECTOR = _in_composer_form(
     'button.size-token-button-composer[type="button"]:not([data-state])'
 )
 # Message units carry a search-unit key whose prefix ("fallback-turn-N") is
@@ -291,8 +296,8 @@ async (args) => {
 }
 """
 
-# Fetches one response body as base64 with at most args.maxBytes bytes read,
-# whether or not the server declares a Content-Length. Redirects are refused
+# args.maxBytes limits the body accepted for base64 encoding, not the bytes
+# read: a chunk can cross the limit before the probe aborts. Redirects are refused
 # so credentials and signed URLs never follow a response to another location.
 FILE_DOWNLOAD_PROBE_JS = r"""
 async (args) => {
@@ -409,38 +414,85 @@ PRO_CONTROLS_JS = r"""
     enabled(pickers[0]) ? pickers[0] : null;
   const expanded = picker?.getAttribute('aria-expanded') === 'true';
   const lines = picker ? labelLines(picker) : [];
-  // pickerLevel is exact only for a label that is the level alone or the level under a
-  // 'Thinking effort' caption. Any other label is not a level name; pickerLabel carries it.
-  const pickerLevel = lines.length === 2 && lines[0] === 'Thinking effort' ? lines[1]
+  let pickerLabel = lines.join('\n');
+  let pickerLevel = lines.length === 2 && lines[0] === 'Thinking effort' ? lines[1]
     : lines.length === 1 ? lines[0] : null;
+  const modelLabels = picker?.querySelectorAll('[data-model-selection-label]');
+  if (!expanded && modelLabels?.length) {
+    // The model name may itself contain Pro. Only its separate effort label can
+    // confirm the open menu's selection; a text judgment must not override it.
+    const model = modelLabels[0];
+    const effort = model.nextElementSibling;
+    const isPro = modelLabels.length === 1 && visible(model) && !model.closest('[aria-hidden="true"]') &&
+      effort?.matches('span') && visible(effort) && !effort.closest('[aria-hidden="true"]') &&
+      effort.innerText.trim() === 'Pro' && pickerLabel === `${model.innerText.trim()} Pro` &&
+      picker.getAttribute('data-selected-reasoning-effort') === 'ultra';
+    pickerLevel = isPro ? 'Pro' : null;
+    pickerLabel = null;
+  }
   const controls = expanded && picker.id && picker.getAttribute('aria-controls');
   const menus = controls ? [...document.querySelectorAll('[role="menu"]')]
     .filter(element => element.id === controls && visible(element) &&
       element.getAttribute('aria-labelledby') === picker.id) : [];
   const menu = menus.length === 1 ? menus[0] : null;
-  const describePower = element => {
-    const sliders = [...element.querySelectorAll('[role="slider"]')];
-    const statuses = [...menu.querySelectorAll('[role="status"][id]')].filter(status =>
-      status.closest('[role="menu"]') === menu &&
-      (element.getAttribute('aria-describedby') || '').split(/\s+/).includes(status.id));
-    const keys = (element.getAttribute('aria-keyshortcuts') || '').split(/\s+/);
-    if (!keys.includes('ArrowLeft') || !keys.includes('ArrowRight') ||
-        sliders.length !== 1 || statuses.length !== 1) return null;
-    const slider = sliders[0];
-    const numbers = ['aria-valuemin', 'aria-valuemax', 'aria-valuenow'].map(name => slider.getAttribute(name));
-    if (!numbers.every(value => /^\d+$/.test(value))) return null;
-    const [min, max, position] = numbers.map(Number);
-    const status = /^([^,]+), (\d+) of (\d+)\.?$/.exec(statuses[0].textContent.trim());
-    if (!status || min > position || position > max ||
-        Number(status[2]) !== position - min + 1 || Number(status[3]) !== max - min + 1) return null;
-    return {level: status[1].trim(), min, max, position};
-  };
   const powers = menu ? [...menu.querySelectorAll('[role="menuitem"][aria-label="Power"]')]
     .filter(element => element.closest('[role="menu"]') === menu && visible(element)) : [];
-  const feedback = powers.length === 1 && matches(powers[0], powerSelector) && enabled(powers[0])
-    ? describePower(powers[0]) : null;
+  // Only fixed rejection codes may reach the log, never menu text or element identifiers.
+  const describePower = () => {
+    if (!picker) return 'picker_unavailable';
+    if (!expanded) return 'picker_closed';
+    if (!menu) return 'menu_unlinked';
+    if (powers.length !== 1) return powers.length ? 'power_ambiguous' : 'power_missing';
+    const element = powers[0];
+    if (!matches(element, powerSelector)) return 'selector_mismatch';
+    if (!enabled(element)) return 'power_disabled';
+    const sliders = [...element.querySelectorAll('[role="slider"]')];
+    const keys = (element.getAttribute('aria-keyshortcuts') || '').split(/\s+/);
+    if (!keys.includes('ArrowRight')) return 'shortcut_missing';
+    if (sliders.length !== 1) return 'slider_count';
+    const slider = sliders[0];
+    if (!enabled(slider)) return 'slider_disabled';
+    const numbers = ['aria-valuemin', 'aria-valuemax', 'aria-valuenow'].map(name => slider.getAttribute(name));
+    if (!numbers.every(value => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)))) return 'slider_values';
+    const [min, max, position] = numbers.map(Number);
+    if (min > position || position > max) return 'slider_range';
+
+    const descriptions = element.getAttribute('aria-describedby')?.split(/\s+/);
+    const statuses = [...menu.querySelectorAll('[role="status"]')].filter(status =>
+      status.closest('[role="menu"]') === menu &&
+      (!descriptions || (status.id && descriptions.includes(status.id))));
+    if (statuses.length > 1) return 'status_ambiguous';
+    if (descriptions && !statuses.length) return 'status_link_broken';
+    const status = statuses[0];
+    if (!descriptions && status) {
+      const owner = status.closest('[role^="menuitem"], button, [role="button"], a[href], [role="link"]');
+      if (!visible(status) || (owner && owner !== element) ||
+          (status.id && menu.querySelector(`[aria-describedby~="${CSS.escape(status.id)}"]`))) return 'status_unowned';
+    }
+
+    // Without a linked ordinal, arbitrary menu text cannot establish an effort name.
+    const knownEffort = /^(Instant|Low|Medium|High|Extra High|Pro)$/;
+    const sliderLevel = slider.getAttribute('aria-valuetext')?.trim();
+    const text = status?.textContent.trim().replace(/\s+\(([^()]+)\)\.?$/, ', $1');
+    if (!status || text === sliderLevel) {
+      if (!knownEffort.test(sliderLevel)) return 'slider_level_unknown';
+      return {level: sliderLevel, min, max, position};
+    }
+    const match = /^([^,]+),\s*(\d+)(?:\s+of\s+|\s*\/\s*)(\d+)(?:\.\s+Consumes usage faster)?\.?$/.exec(text);
+    if (!match) return 'status_format';
+    if (Number(match[2]) !== position - min + 1 || Number(match[3]) !== max - min + 1) return 'status_range';
+    const level = match[1].trim();
+    if (!descriptions && !knownEffort.test(level)) return 'status_level_unknown';
+    if (!/^[A-Za-z]+(?:[ -][A-Za-z]+)*$/.test(level) ||
+        (level !== 'Pro' && /\bPro\b/i.test(level))) return 'status_level_invalid';
+    if (sliderLevel !== undefined && sliderLevel !== level) return 'level_conflict';
+    return {level, min, max, position};
+  };
+  const result = describePower();
+  const powerIssue = typeof result === 'string' ? result : null;
+  const feedback = powerIssue ? null : result;
   return {picker, power: feedback ? powers[0] : null, pickers, powers, menu, expanded, pickerLevel,
-    pickerLabel: lines.join('\n'), feedback};
+    pickerLabel, feedback, powerIssue};
 }
 """
 
@@ -451,6 +503,7 @@ PRO_CONTROLS_JS = r"""
 # of exactly one selector-matched composer that satisfies this same predicate.
 LOCATOR_CONTRACT_JS = r"""
 (target, composerSelector) => {
+  const composerForms = __COMPOSER_FORMS__;
   const isVisibleCandidate = (element) => {
     const style = getComputedStyle(element);
     const rect = element.getBoundingClientRect();
@@ -469,8 +522,8 @@ LOCATOR_CONTRACT_JS = r"""
     const form = element.closest('form');
     if (form === null) return false;
     if (
-      document.querySelector('form[data-chatgpt-composer]') !== null &&
-      !form.matches('form[data-chatgpt-composer]')
+      !composerForms.some(selector => form.matches(selector)) &&
+      composerForms.some(selector => document.querySelector(selector))
     ) return false;
     return element.getAttribute('contenteditable') === 'true' ||
       element.tagName === 'TEXTAREA';
@@ -491,7 +544,9 @@ LOCATOR_CONTRACT_JS = r"""
     element.tagName === 'BUTTON' && element.type === 'submit' &&
     composerForm !== null && element.form === composerForm;
 }
-""".replace("__MESSAGE_UNIT_SELECTOR__", USER_MESSAGE_SELECTOR.split("$=", 1)[0] + "]")
+""".replace("__MESSAGE_UNIT_SELECTOR__", USER_MESSAGE_SELECTOR.split("$=", 1)[0] + "]").replace(
+    "__COMPOSER_FORMS__", json.dumps(_COMPOSER_FORMS),
+)
 
 # Match only in the semantic scope, even when an unrelated portal or form has
 # identical markup. Rediscovery receives fixed structural selectors, not DOM values.
@@ -505,7 +560,7 @@ PRO_LOCATOR_SCOPE_JS = r"""
   const ui = (__CONTROLS__)(form, args.target === 'power' ? args.pickerSelector : '*', '*');
   if (args.target === 'power') {
     return {candidates: ui.powers, control: ui.power,
-      selector: '[role="menuitem"][aria-label="Power"][aria-keyshortcuts][aria-describedby]'};
+      selector: '[role="menuitem"][aria-label="Power"][aria-keyshortcuts]'};
   }
   return {
     candidates: ui.pickers, control: ui.picker,

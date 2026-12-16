@@ -2,20 +2,23 @@
 
 ## Behavior
 
-- Serves `POST /v1/messages` in Anthropic Messages format: models with a
-  `model_map` entry (`settings.json` or `CLAUDEX_MODEL_MAP`) are routed to the
-  provider-prefixed target backend, while everything else is forwarded
-  byte-for-byte to the real Anthropic API with the client's own credentials,
-  except for incompatible server-tool history described below.
-- Answers as the Claude model the client requested. The requested model name
-  replaces the mapped upstream model in Responses-family output and in both
-  streaming and non-streaming native Messages output, so Claude Code
-  heuristics keyed on model names keep working for built-in and custom routes.
+- `POST /v1/messages` and `POST /v1/messages/count_tokens` use `model_map`
+  (`settings.json` or `CLAUDEX_MODEL_MAP`) to select a provider-prefixed target.
+  Requests without a match take the Anthropic passthrough path. By default it
+  forwards client credentials; [account routing](#mixing-claude-and-codex-models)
+  can replace them.
+- On ordinary mapped requests, both Responses and native Messages routes
+  restore the requested model name in `message_start` events and non-streaming
+  responses. A [compaction reroute](compaction.md#compaction-reroute) can expose
+  the destination model instead. A direct `claude:` reroute leaves Anthropic's
+  response model untouched.
 
 ## Runtime mapping API
 
-The model map can be changed while the gateway is running — no restart of
-the gateway or its clients:
+You can change the map without restarting the gateway or its clients. Use the
+gateway's own host. If `CLAUDEX_LOCAL_TOKEN` is configured, add
+`-H 'Authorization: Bearer <local-token>'` to each `curl` command, replacing
+`<local-token>` with the configured value.
 
 ```sh
 curl http://127.0.0.1:8787/admin/settings/mapping
@@ -33,12 +36,11 @@ environment would silently win again on restart. Custom provider definitions
 and `context_window_map` cannot be changed through this endpoint.
 
 `GET` and a successful `PUT` return the current `model_map`, an `env_locked`
-object (`{"model_map": "CLAUDEX_MODEL_MAP"}` while the variable is set, else
-`null`), the `codex_home`, `grok_home`, and `kimi_code_home` paths, and, when
+object, the `codex_home`, `grok_home`, and `kimi_code_home` paths, and, when
 custom providers are configured, their safe
-[metadata](custom-providers.md#catalog-health-and-dashboard-semantics). The
-endpoint honors `CLAUDEX_LOCAL_TOKEN` and only answers requests whose `Host` is
-the gateway itself, so foreign web pages cannot drive it from a browser.
+[metadata](custom-providers.md#catalog-health-and-dashboard-semantics).
+`env_locked` is `{"model_map": "CLAUDEX_MODEL_MAP"}` while the variable is set
+and `{"model_map": null}` otherwise.
 
 ## Model mapping examples
 
@@ -122,36 +124,40 @@ approximate characters/4 fallback. See [Custom providers](custom-providers.md#cu
 
 ## Mixing Claude and Codex models
 
-The map decides per request: mapped models are translated to Codex, unmapped
-models are forwarded to the real Anthropic API with their headers, betas,
-and credentials. Native request bodies retain their original bytes;
-incompatible server-tool history is the exception described below. Model names
-stay real Claude names on both paths, so every Claude Code heuristic keyed on
-the model name keeps working.
+With this map, `/model opus` and background haiku tasks run on Codex while
+fable and sonnet use Anthropic passthrough:
 
 ```sh
 CLAUDEX_MODEL_MAP='{"opus":"codex:gpt-5.6-sol","haiku":"codex:gpt-5.6-luna"}' \
 uv run claudex-gateway
 ```
 
-Here `/model opus` and background haiku tasks run on Codex while fable and
-sonnet stay on Anthropic. By default, passthrough requires a real Claude
-login: Claude Code attaches its own OAuth token, and the gateway forwards it
-to Anthropic for unmapped models. `ANTHROPIC_AUTH_TOKEN=dummy` must not be
-set — the placeholder would be forwarded and rejected by Anthropic.
+**Default passthrough** forwards client credentials and beta headers to
+Anthropic. Use a valid Anthropic credential, such as Claude Code's own OAuth
+token, not `ANTHROPIC_AUTH_TOKEN=dummy`. The body keeps its original bytes
+unless [incompatible server-tool history](#server-tool-history-across-backends)
+needs repair.
 
-`CLAUDEX_LOCAL_TOKEN` shares that `Authorization` header: when the token is
-set, clients authenticate to the gateway with it, and the same header is what
-Anthropic receives for unmapped models — so passthrough traffic fails with an
-auth error unless the token happens to be a credential Anthropic accepts. To
-run with a local token, add a catch-all map entry (a substring key every
-Claude model name contains, e.g. `{"claude": "codex:gpt-5.5"}`) so no request ever
-reaches the passthrough path.
+**A local token authenticates the client to the gateway.** When
+`CLAUDEX_LOCAL_TOKEN` is configured, clients must send it as
+`Authorization: Bearer <local-token>`. Default passthrough forwards that same
+header to Anthropic, which may reject it. To keep the token local, use managed
+passthrough rather than relying on a substring key such as `claude`. Unmatched
+names, missing or non-string models, and unparseable JSON still reach
+passthrough, including on `/v1/messages/count_tokens`.
 
-Both constraints disappear when a [registered account is
-selected](claude-accounts.md#serving-with-a-registered-account-account-use): the gateway then
-consumes client credentials instead of forwarding them, so a dummy token —
-or the local token itself — is exactly what the client should send.
+**Managed passthrough** keeps those credentials separate. With a
+[selected account](claude-accounts.md#serving-with-a-registered-account-account-use),
+the gateway uses that account alone when routing is disabled. In `fallback`
+mode it tries the selected account first if eligible; without a selection it
+uses default passthrough. [Balanced routing](claude-accounts.md#balanced-routing-across-the-pool)
+uses the pool even without a selection.
+
+Managed requests still require the local token when configured. The gateway
+strips client `Authorization` and `x-api-key` headers, supplies the serving
+account's OAuth token and ensures the OAuth beta is present. In addition to
+history repair, it replaces an existing `account_uuid` in the JSON string
+`metadata.user_id` with the serving account's UUID or removes it if unavailable.
 
 ### Server-tool history across backends
 

@@ -262,8 +262,8 @@ def create_app(config: GatewayConfig, daemon_nonce: str | None = None) -> Starle
         # Every daemon capable of serving the Claude account pool — disabled,
         # fallback, or balanced routing mode alike — takes this lease before
         # any endpoint is exposed and holds it for the process lifetime.
-        # Routing-mode transitions never acquire or release it. This is the
-        # same nonblocking exclusive lock used to serialize `account login`.
+        # Routing-mode transitions never acquire or release it. Account login
+        # uses a separate capture lock.
         pool_dir = paths.claude_account_pool_dir()
         pool_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         claude_pool_lease = try_file_lock(paths.claude_account_pool_lock())

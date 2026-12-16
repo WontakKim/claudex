@@ -5,9 +5,7 @@ survives onto the wire for a compaction request; the only reliable signal is
 the literal text of the final `user` message the client sends when it asks
 the model to summarize the conversation. This single detector covers all
 three compaction variants (full compact, partial `from`, partial `up_to`)
-because they share the same header and marker text. See
-`.docs/research/claude-code/compact-detection.md` for how these literals
-were extracted.
+because they share the same header and marker text.
 
 Once a compaction request is detected, `build_reroute_payload` and
 `build_reroute_headers` prepare an independent Anthropic-bound call: the
@@ -160,15 +158,10 @@ def build_reroute_headers(
     Always sets `content-type: application/json`. Copies `accept`,
     `anthropic-version`, and `anthropic-beta` when present, defaulting
     `anthropic-version` to `2023-06-01`. Copies `x-api-key` only when it is
-    non-blank. Copies `authorization` only when it has the same syntactic
-    Bearer shape `_require_local_token` checks (a "Bearer <token>" value
-    with a non-empty token) and either no `local_token` is configured or
-    the parsed token differs from `local_token` -- compared with
-    `hmac.compare_digest` rather than `==` so the gateway-local token can
-    never leak through a timing side channel, and so the gateway-local
-    bearer token itself is never forwarded to Anthropic. Returns `None`
-    when neither credential form survives, since no reroute is attempted
-    without a genuine Anthropic credential.
+    non-blank. Copies `authorization` only for a non-empty Bearer token
+    that does not match the configured `local_token`. Returns `None` if
+    neither credential header survives. These checks filter header syntax
+    and the local Bearer token; only Anthropic can validate the credential.
     """
     lowered = {key.lower(): value for key, value in headers.items()}
     result: dict[str, str] = {"content-type": "application/json"}

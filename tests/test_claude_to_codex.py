@@ -1399,10 +1399,8 @@ def test_escaped_literal_backslash_p_text_is_left_alone() -> None:
 
 
 def test_codex_regex_compat_is_opt_in_and_off_by_default() -> None:
-    # Without the compatibility mode the schema must pass through verbatim:
-    # custom Responses backends may validate patterns with a JavaScript
-    # engine, and a global rewrite previously turned JS-valid patterns such
-    # as \p{Lu} into hard TranslationError rejections for them.
+    # Custom Responses backends may accept JavaScript property escapes such
+    # as \p{Lu} that the Codex compatibility rewrite rejects.
     schema = {
         "type": "object",
         "properties": {
