@@ -264,12 +264,22 @@ def test_expired_recovery_has_no_side_effects():
     perform.assert_not_awaited()
 
 
-def test_model_calls_share_one_minute_across_steps():
-    choices = {**_CHOICES, "nested": True}
-    result, complete, _ = _run([_SUBMENU, choices], [_OPEN, '{"action":"decline"}'], remaining_seconds=120)
+@pytest.mark.parametrize("elapsed_seconds", [20, 45])
+def test_model_calls_share_one_minute_across_steps(monkeypatch, elapsed_seconds):
+    now = 100.0
+    monkeypatch.setattr(asyncio.BaseEventLoop, "time", lambda self: now)
+
+    def snapshots():
+        nonlocal now
+        yield _SUBMENU
+        now += elapsed_seconds
+        yield {**_CHOICES, "nested": True}
+
+    result, complete, _ = _run(snapshots(), [_OPEN, '{"action":"decline"}'], remaining_seconds=120)
     assert result is False
     first, second = [request.kwargs["timeout_seconds"] for request in complete.await_args_list]
-    assert 0 < second < first <= 60
+    assert 0 < first <= 60
+    assert 0 < second <= 60 - elapsed_seconds
 
 
 @pytest.mark.parametrize("stage", ["observe", "complete", "perform"])
