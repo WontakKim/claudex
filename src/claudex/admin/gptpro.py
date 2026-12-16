@@ -18,6 +18,7 @@ from claudex import server_support
 from claudex.admin.common import (
     _admin_guard,
     _read_json_object,
+    _redact_configured_credential,
     _require_json_content_type,
 )
 from claudex.config import GatewayConfig
@@ -295,14 +296,13 @@ async def _handle_admin_gptpro_connect(request: Request) -> JSONResponse:
             start_new_session=True,
         )
     except OSError as exc:
-        return JSONResponse(
-            {
-                "ok": False,
-                "exit_code": None,
-                "output": f"connect failed to run: {exc}; install the Claude Code CLI "
-                "and ensure `claude` is on PATH",
-            }
+        output = (
+            f"connect failed to run: {exc}; install the Claude Code CLI "
+            "and ensure `claude` is on PATH"
         )
+        if config.local_token is not None:
+            output = _redact_configured_credential(output, config.local_token)
+        return JSONResponse({"ok": False, "exit_code": None, "output": output})
 
     try:
         stdout, _stderr = await asyncio.wait_for(
@@ -328,6 +328,8 @@ async def _handle_admin_gptpro_connect(request: Request) -> JSONResponse:
         )
 
     output = stdout.decode("utf-8", errors="replace")
+    if config.local_token is not None:
+        output = _redact_configured_credential(output, config.local_token)
     return JSONResponse(
         {
             "ok": process.returncode == 0,

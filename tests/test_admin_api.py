@@ -3609,6 +3609,51 @@ class TestAdminGptProApi:
         ]
         assert token not in response.json()["output"]
 
+    @pytest.mark.parametrize(
+        ("exit_code", "diagnostic"),
+        [
+            (0, "MCP server added"),
+            (1, "MCP registration failed"),
+            (None, "Permission denied"),
+        ],
+    )
+    def test_connect_redacts_local_token_from_diagnostics(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        exit_code: int | None,
+        diagnostic: str,
+    ) -> None:
+        token = "synthetic-mcp-token"
+        output = f"{diagnostic}: Authorization: Bearer {token}\necho: {token}\n"
+        if exit_code is None:
+            monkeypatch.setattr(
+                admin_gptpro.asyncio,
+                "create_subprocess_exec",
+                AsyncMock(side_effect=OSError(output)),
+            )
+        else:
+            self._mock_connect_process(monkeypatch, exit_code=exit_code, output=output)
+
+        config = GatewayConfig(local_token=token)
+        with self._client(monkeypatch, tmp_path, config=config) as client:
+            response = client.post(
+                "/admin/gptpro/connect",
+                json={},
+                headers={"authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert set(payload) == {"ok", "exit_code", "output"}
+        assert payload["ok"] is (exit_code == 0)
+        assert payload["exit_code"] == exit_code
+        assert diagnostic in payload["output"]
+        if exit_code is None:
+            assert "install the Claude Code CLI" in payload["output"]
+        assert token not in payload["output"]
+        assert token not in response.text
+
     def test_connect_reports_cli_failure(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
