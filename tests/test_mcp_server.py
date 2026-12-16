@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -431,7 +432,11 @@ def test_tool_descriptions_enumerate_failure_recovery_actions() -> None:
         for failure_action_label in failure_action_labels:
             assert failure_action_label in description
         assert "no_raw_turn: no finished nonce-correlated raw answer" in description
-        assert "check evidence.recovery" in description
+        no_raw_turn = description.split("- no_raw_turn:", 1)[1].split("\n- ", 1)[0]
+        assert "check evidence.recovery to see whether polling ran" not in no_raw_turn
+        assert re.search(r"check evidence\.recovery\b", no_raw_turn)
+        assert re.search(r"\brecovery_failure\b", no_raw_turn)
+        assert re.search(r"\brecovery_detail\b", no_raw_turn)
         assert (
             "Send was not clicked, but attachments may already have been uploaded"
             in description
