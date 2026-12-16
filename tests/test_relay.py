@@ -341,12 +341,8 @@ def _create_test_client(
     custom_client: type = FakeOpenAICompatibleClient,
     base_url: str = "http://testserver",
 ) -> TestClient:
-    # T-9's lifespan acquires the process-lifetime claude account pool lease
-    # (paths.runtime_dir() == Path.home() / ".claudex") for every routing
-    # mode, so a naive lifespan test run against the REAL HOME would contend
-    # with a live claudex-gateway daemon holding that lock (G-6). Isolate
-    # HOME to this test's own tmp_path before the lifespan ever runs, unless
-    # the caller already isolated it to somewhere else first.
+    # Every routing mode acquires the pool lease at startup. Isolate it from
+    # the running daemon without replacing a caller's own temporary HOME.
     if Path.home() == _REAL_HOME:
         monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(server, "CodexAuthManager", codex_auth)
@@ -930,10 +926,8 @@ def test_streaming_mid_stream_overflow_uses_context_window_override(
 
 
 def test_non_streaming_mid_stream_overflow_reports_numbers() -> None:
-    # T-5's mid-stream overflow coverage only exercised the streaming
-    # translation path (_translate_claude_sse); a non-streaming mapped
-    # request goes through _aggregate_claude_response's own exception
-    # handler instead, which must synthesize the same numeric pair.
+    # Aggregation handles upstream failures separately from SSE translation,
+    # but the client still needs both token counts to trim the prompt.
     config = GatewayConfig(model_map={"opus": "codex:gpt-5.6-sol"})
     app = server.create_app(config)
     # The lifespan requires real Codex credentials, so set the state
@@ -1475,16 +1469,15 @@ def test_kimi_stream_rewrites_only_message_start() -> None:
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "text/event-stream"
-    lines = response.content.decode().split("\n")
-    assert lines[0] == "event: message_start"
-    message_start = json.loads(lines[1].removeprefix("data: "))
-    assert message_start["message"]["model"] == "claude-opus-4-6"
-    # Every line outside message_start is relayed byte-identical.
-    assert (
-        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}'
-        in lines
-    )
-    assert 'data: {"type":"message_stop"}' in lines
+    start, suffix = response.content.split(b"\n\n", 1)
+    event, data = start.split(b"\n")
+    assert event == b"event: message_start"
+    assert data.startswith(b"data:")
+    assert json.loads(data.removeprefix(b"data:")) == {
+        "type": "message_start",
+        "message": {"id": "msg_1", "model": "claude-opus-4-6"},
+    }
+    assert suffix == sse_body.split(b"\n\n", 1)[1]
 
 
 def test_anthropic_stream_yields_complete_sse_events() -> None:
@@ -2808,7 +2801,7 @@ def test_grok_pre_stream_overflow_uses_catalog_context_window() -> None:
     assert actual > limit
 
 
-# --- /v1/messages routing: compaction reroute trigger (T-5) ---------------
+# --- /v1/messages routing: compaction reroute trigger ---------------------
 
 _COMPACTION_RAW_TARGET = "claude:claude-sonnet-5"
 _COMPACTION_CANONICAL_TARGET = "claude-sonnet-5"
@@ -3502,14 +3495,9 @@ def test_compaction_reroute_never_reenters_the_model_map_via_the_canonical_targe
     assert stub.payloads == []
 
 
-# --- /v1/messages routing: compaction reroute trigger, stream:true (T-6) --
-# stream:true shares every pre-commit step with stream:false (T-5 above): an
-# HTTP 2xx response is the sole commit boundary, not the first relayed byte.
-# Once committed, `_CompactionStreamRelay` owns the upstream response and
-# relays `aiter_bytes()` unchanged; these tests exercise both the full
-# `/v1/messages` round trip (via `_gateway`/`_TrackedByteStream`) and, for
-# the ownership/closure properties, `_CompactionStreamRelay` directly --
-# the same style already used above for `_translate_claude_sse`.
+# --- /v1/messages routing: streaming compaction reroute -------------------
+# A native Anthropic stream commits at HTTP 2xx headers, before the first
+# body byte. The relay then owns the response and forwards its bytes unchanged.
 
 
 def test_compaction_stream_reroute_success_relays_sse_bytes_and_headers() -> None:
@@ -4401,13 +4389,14 @@ def test_account_passthrough_swaps_credentials_and_rewrites_metadata(
     assert "claude-code-20250219" in betas
     assert "oauth-2025-04-20" in betas
     forwarded = json.loads(upstream.content)
-    forwarded_user_id = json.loads(forwarded["metadata"]["user_id"])
-    assert forwarded_user_id["account_uuid"] == "serving-account-uuid"
-    assert forwarded_user_id["session_id"] == "11111111-2222-4333-8444-555555555555"
-    assert forwarded_user_id["device_id"] == "d" * 64
-    # Everything except the metadata rewrite is byte-for-byte the client's body.
-    assert forwarded["model"] == "claude-fable-5"
-    assert forwarded["messages"] == _account_body()["messages"]
+    forwarded["metadata"]["user_id"] = json.loads(forwarded["metadata"]["user_id"])
+    expected = _account_body("claude-fable-5")
+    expected["metadata"]["user_id"] = {
+        "account_uuid": "serving-account-uuid",
+        "session_id": "11111111-2222-4333-8444-555555555555",
+        "device_id": "d" * 64,
+    }
+    assert forwarded == expected
 
 
 def test_account_passthrough_strips_account_uuid_when_capture_recorded_none(
@@ -5286,17 +5275,14 @@ def test_pool_skips_unregistered_serving_id_when_other_ready_accounts_exist(
     assert [call.headers["authorization"] for call in calls] == ["Bearer pool-access-1"]
 
 # ---------------------------------------------------------------------------
-# Balanced routing lifecycle: transactional mode changes, restart-preserving
-# shutdown, fail-closed dispatch (T-10)
+# Balanced routing setup and fail-closed dispatch
 # ---------------------------------------------------------------------------
 
 _BALANCED_ACCOUNT_UUID = "11111111-2222-3333-4444-555555555555"
 
 
 def _balanced_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Isolate HOME under `tmp_path` and clear the env-lock override, exactly
-    like `TestAdminClaudeRoutingApi._admin_client` -- so registry/pool state
-    lives under an isolated, per-test `.claudex` directory."""
+    """Isolate registry and pool state and allow routing changes through the admin API."""
     monkeypatch.delenv("CLAUDEX_CLAUDE_ACCOUNT_ROUTING", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
@@ -5304,21 +5290,16 @@ def _balanced_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def _register_balanced_ready_account(
     *, email: str = "balanced@example.com", account_uuid: str | None = _BALANCED_ACCOUNT_UUID
 ) -> str:
-    """Register one ready account. With the default canonical `account_uuid`, it
-    carries a valid T-3 profile fingerprint and can enable balanced routing; a
-    caller after `account_uuid=None` (or any non-UUID string, e.g.
-    `_register_serving_account`'s own default) gets one that cannot.
+    """Register a ready account with a valid UUID by default.
+
+    A missing or invalid UUID prevents a profile fingerprint from being computed.
     """
     return _register_serving_account(email=email, account_uuid=account_uuid)
 
 def test_balanced_dispatch_fails_closed_when_runtime_not_active(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Fail-closed dispatch (Step 6): "balanced" persisted/published with no
-    active runtime (never prepared -- the lifespan never ran) is the
-    *inconsistent* state, reserved for the 503 -- never a silent fallback to
-    single-account routing.
-    """
+    """A missing balanced runtime must not silently select single-account routing."""
     monkeypatch.setenv("HOME", str(tmp_path))
 
     def handler(_request: httpx.Request) -> httpx.Response:
@@ -5334,17 +5315,12 @@ def test_balanced_dispatch_fails_closed_when_runtime_not_active(
     assert response.json()["error"]["message"] == "balanced routing is not active"
 
 # ---------------------------------------------------------------------------
-# Balanced serve-path chain runner: commit-at-headers protocol and §6.5
-# exhaustion responses (T-11). The Step 3 fallback-regression guard is every
-# `test_pool_*`/`test_account_passthrough_*` test above, left byte-for-byte
-# unmodified and still green in this same run.
+# Balanced routing: account selection, commit at headers and exhausted chains
 # ---------------------------------------------------------------------------
 
 
 def _register_balanced_accounts(count: int) -> list[tuple[str, str]]:
-    """Register `count` balanced-ready accounts, each with a distinct valid T-3
-    fingerprint and a distinct access token, in registration order.
-    """
+    """Return accounts with distinct profile fingerprints and tokens in registration order."""
     accounts = []
     for index in range(count):
         access_token = f"balanced-access-{index}"
@@ -5358,16 +5334,13 @@ def _register_balanced_accounts(count: int) -> list[tuple[str, str]]:
     return accounts
 
 
-_USAGE_PROBE_PATH = "/api/oauth/usage"  # claude_usage._CLAUDE_USAGE_URL's path component
+_USAGE_PROBE_PATH = "/api/oauth/usage"  # Path of claudex.claude.usage._CLAUDE_USAGE_URL
 
 
 def _usage_probe_intercepting_handler(anthropic_handler: Any) -> Any:
-    """Wrap `anthropic_handler` so the T-18 background usage poll driver's own
-    automatic probe (`GET .../api/oauth/usage`) is answered directly with a
-    no-window "ok" envelope, without ever reaching `anthropic_handler` --
-    once balanced routing is active, that driver immediately runs its own
-    warm-up poll in the background, and most tests here only care about
-    `/v1/messages` traffic (call counts, retry/migration sequencing, ...).
+    """Keep background usage polls out of message call counts and retry sequences.
+
+    Balanced routing starts a warm-up poll as soon as it becomes active.
     """
 
     def transport_handler(request: httpx.Request) -> httpx.Response:
@@ -5383,10 +5356,8 @@ def _enable_balanced(
 ) -> Any:
     """Swap in a mock Anthropic transport and enable balanced routing.
 
-    `intercept_usage_probe` (default `True`, T-18) wraps `anthropic_handler`
-    with `_usage_probe_intercepting_handler`; pass `False` for the few tests
-    that deliberately want to observe or control the driver's own automatic
-    probe's HTTP behavior.
+    Pass `intercept_usage_probe=False` to handle background usage probes
+    in `anthropic_handler` alongside message requests.
 
     Returns the resulting `ClaudeBalancedRuntime`.
     """
@@ -7117,7 +7088,7 @@ def test_synthetic_all_cooling_response_unchanged(
         assert retry_after <= 61
 
 
-def test_balanced_returns_the_adjudicated_503_byte_exact_when_the_candidate_set_is_empty(
+def test_balanced_returns_503_when_no_account_is_eligible(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _balanced_env(monkeypatch, tmp_path)
@@ -7644,22 +7615,23 @@ def test_balanced_count_tokens_never_creates_a_pin_or_a_cooldown(
 
         response = client.post("/v1/messages/count_tokens", json=body)
 
-        # A 429 relays verbatim -- no failover chain, no cooldown bookkeeping --
-        # matching the council-pinned "never creates ... cooldowns" rule.
         assert response.status_code == 429
         assert runtime.router.pin_count() == 0
+        assert runtime.router.account_cooldown_deadline(account_id) is None
+        assert runtime.router.family_cooldown_deadline(account_id, "fable") is None
         assert not client.app.state.claude_account_cooldowns.is_cooling(account_id)
 
 # ---------------------------------------------------------------------------
-# Durable cooldowns, Fable family gate, capability evidence, removal cleanup
-# (T-12, design v2 §6.4/§5.5/§5.7, adjudication G)
+# Balanced routing: Fable family cooldowns and capability evidence
 # ---------------------------------------------------------------------------
 
 
 def _ingest_gate_satisfying_fable_observations(router: ClaudeBalancedRouter, account_id: str) -> None:
-    """Fresh, REAL readings satisfying every non-status/non-family §6.4 gate
-    condition: `fable_weekly` >=99%, `five_hour`/`seven_day` <=70%, all <=15 min
-    old, with a valid future Fable reset."""
+    """Simulate readings that qualify a Fable 429 for a family cooldown.
+
+    The gate requires `fable_weekly` >=99%, `five_hour` and `seven_day` <=70%,
+    readings at most 15 minutes old, and a future Fable reset.
+    """
     router.ingest_observation(
         account_id,
         "fable_weekly",
@@ -7752,10 +7724,7 @@ def test_balanced_fable_429_with_one_stale_observation_fails_the_family_gate_and
 def test_balanced_successful_2xx_records_eligible_capability_evidence_for_the_request_model(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A successful balanced 2xx records ELIGIBLE capability evidence for the
-    request's own capability key (adjudication G) -- and never implies
-    eligibility for a different key.
-    """
+    """Success for one capability key does not imply eligibility for another."""
     _balanced_env(monkeypatch, tmp_path)
     account_id, _access_token = _register_balanced_accounts(1)[0]
 
