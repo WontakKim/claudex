@@ -305,19 +305,20 @@ def test_tools_list_exposes_job_tools_schemas_and_usage_guidance() -> None:
                 "type": "string",
                 "description": (
                     "'new' forces a fresh conversation; a conversation UUID (a "
-                    "previous thread_ref) continues that conversation; omit to "
-                    "continue this session's most recently completed "
-                    "conversation."
+                    "previous thread_ref) continues that conversation. Omit "
+                    "to continue this session's last successful ask_gpt_pro "
+                    "conversation or start a new one if unbound. To follow up "
+                    "after recover_gpt_pro, pass its thread_ref explicitly."
                 ),
             },
             "attachments": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "Optional plain-text file paths to attach (UTF-8 only; at "
-                    "most 10 files and 1.2 MB total; questions over ~35 KB are "
-                    "spilled into an attachment automatically, so send full "
-                    "text)."
+                    "Optional paths to NUL-free UTF-8 plain-text files readable "
+                    "on the gateway host. The limits of 10 files and 1.2 MB "
+                    "total include any question attachment. Questions over "
+                    "~35 KB are attached automatically, so send the full text."
                 ),
             },
         },
@@ -341,21 +342,29 @@ def test_tools_list_exposes_job_tools_schemas_and_usage_guidance() -> None:
     assert "An expired failure" in ask_description
     assert "recover_gpt_pro" in ask_description
     assert "self-contained whenever possible" in ask_description
-    assert "up to 10 UTF-8 plain-text files totaling 1.2 MB" in ask_description
+    assert "NUL-free UTF-8 plain-text files" in ask_description
+    assert "readable on the gateway host" in ask_description
+    assert "10 files and 1.2 MB total" in ask_description
+    assert "question attachment counts toward both limits" in ask_description
     assert "Questions over ~35 KB" in ask_description
     assert "send the full text" in ask_description
     assert (
-        "Omitting thread continues this MCP session's most recently completed "
-        "conversation"
-        in ask_description
+        "Omitting thread continues the conversation from this MCP session's "
+        "last successful ask_gpt_pro job" in ask_description
     )
+    assert "starts a new one if unbound" in ask_description
     assert "ChatGPT can see previous turns" in ask_description
     assert 'Set thread to "new" to force a fresh conversation' in ask_description
     assert "conversation UUID from a previous thread_ref" in ask_description
     assert "Asks in the same conversation are serialized" in ask_description
     assert "status reports that an ask is waiting" in ask_description
     assert "GPTPRO_CONTEXT_REQUEST_V1" in ask_description
-    assert "omitting thread continues the conversation" in ask_description
+    assert "gather the requested material and call again" in ask_description
+    assert "After recover_gpt_pro, pass the recovered thread_ref as thread" in (
+        ask_description
+    )
+    assert "for all follow-ups, including context requests" in ask_description
+    assert "omitting thread can target a previous conversation" in ask_description
     assert "explicitly requests ChatGPT Pro" in ask_description
     assert "consequential judgment" in ask_description
     status_description = tools["ask_gpt_pro_status"]["description"]
@@ -363,7 +372,9 @@ def test_tools_list_exposes_job_tools_schemas_and_usage_guidance() -> None:
     assert "thread_ref is preserved throughout the job lifecycle" in (
         status_description
     )
-    assert "binding only after the ask succeeds" in status_description
+    assert "thread_ref can appear before completion" in status_description
+    assert "Only successful ask_gpt_pro jobs update" in status_description
+    assert "recover_gpt_pro leaves the binding unchanged" in status_description
     assert "queued means awaiting admission" in status_description
     assert "asks in other conversations can continue in parallel" in (
         status_description
@@ -384,6 +395,13 @@ def test_tools_list_exposes_job_tools_schemas_and_usage_guidance() -> None:
         result_description
     )
     assert "failure=expired" in result_description
+    assert "one entry per distinct sandbox: path" in result_description
+    recovery_description = tools["recover_gpt_pro"]["description"]
+    assert "leaves the session binding unchanged" in recovery_description
+    assert "including replies to GPTPRO_CONTEXT_REQUEST_V1" in recovery_description
+    assert "pass the recovered thread_ref as thread to ask_gpt_pro" in (
+        recovery_description
+    )
 
 
 def test_tool_descriptions_enumerate_failure_recovery_actions() -> None:
@@ -412,6 +430,12 @@ def test_tool_descriptions_enumerate_failure_recovery_actions() -> None:
     for description in (status_description, result_description):
         for failure_action_label in failure_action_labels:
             assert failure_action_label in description
+        assert "no_raw_turn: no finished nonce-correlated raw answer" in description
+        assert "check evidence.recovery" in description
+        assert (
+            "Send was not clicked, but attachments may already have been uploaded"
+            in description
+        )
         # Unknown submission must not be described as safe to retry.
         assert "recover_gpt_pro" in description
         assert "Unknown outcome is not proof" in description
@@ -1052,8 +1076,6 @@ def test_failed_result_preserves_domain_error_mapping(
             {"ask_id": ask_id},
         )
 
-    # Previous retry-only messages concealed uncertainty; preserve the error
-    # flag and require factual classification plus structured diagnostics.
     assert result["isError"] is True
     assert f"[{provider_error.failure}]" in result["content"][0]["text"]
     assert str(provider_error) in result["content"][0]["text"]
