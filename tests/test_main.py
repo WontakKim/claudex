@@ -963,10 +963,8 @@ def test_login_subcommand_is_gone(tmp_path: Path) -> None:
 def test_foreground_start_fails_with_the_pinned_message_when_pool_lock_is_held(
     tmp_path: Path,
 ) -> None:
-    # Every routing mode shares one claude account pool lease (T-9); a
-    # process already holding it (in-process here, standing in for another
-    # gateway) must make a freshly spawned foreground gateway abort startup
-    # instead of silently serving alongside it.
+    # The in-process holder stands in for another gateway using the same
+    # Claude account pool. All routing modes share this lease.
     env = _gateway_env(tmp_path, _free_port())
     holder = try_file_lock(_pool_lock_file(tmp_path))
     assert holder is not None
@@ -989,10 +987,8 @@ def test_foreground_start_fails_with_the_pinned_message_when_pool_lock_is_held(
 # `compact` command family: unit tests around the daemon-aware helpers
 # (probe classification, endpoint resolution, URL bracketing, the
 # /admin/settings/compaction HTTP client, envelope validation), plus command-level
-# tests for show/set/off across the outcome matrix. These run in-process
-# with `urllib.request.urlopen` (and, for the outcome matrix, the probe and
-# admin helpers themselves) faked, rather than spawning real subprocess
-# daemons -- focused unit coverage per the task's own guidance.
+# tests for show/set/off across the outcome matrix. The unit tests stub the
+# HTTP transport; the outcome matrix also stubs the probe and admin helpers.
 # ---------------------------------------------------------------------------
 
 _HELLO_BODY = json.dumps({"hello": "claudex-gateway", "version": "9.9.9"}).encode()
@@ -1525,9 +1521,6 @@ def test_parse_compaction_envelope_rejects_a_wrongly_typed_last_reroute() -> Non
 
 
 def test_compact_test_is_an_unsupported_form(capsys: pytest.CaptureFixture[str]) -> None:
-    # "compact test" (unlike `compact`/`compact set`/`compact off`) was
-    # deliberately never implemented; every unsupported argument form,
-    # including this one, exits 2 with a usage message.
     exit_code = compact._compact_main(["test"])
     err = capsys.readouterr().err
     assert exit_code == 2

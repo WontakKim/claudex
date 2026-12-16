@@ -12,23 +12,44 @@ credential state per provider.
 
 ## Start the gateway
 
-From the repository root of a source checkout:
+From the repository root of a source checkout, choose one startup mode.
+
+### Run in the background
 
 ```sh
-uv run claudex-gateway               # background; logs to ~/.claudex/gateway.log
-uv run claudex-gateway --foreground  # attached to the terminal
+uv run claudex-gateway
+```
+
+With the default host and port, a successful start prints
+`claudex-gateway started on http://127.0.0.1:8787` with the daemon PID and log
+path (`~/.claudex/gateway.log`), then returns control to your terminal.
+An invalid configuration prints `configuration error: ...` and exits without
+starting; if the daemon exits during startup, the launcher prints the last
+lines of its log.
+
+### Run in the foreground
+
+To keep the gateway attached to your terminal instead, run:
+
+```sh
+uv run claudex-gateway --foreground
+```
+
+Use a second terminal for Claude Code. Press `Ctrl+C` in the gateway terminal
+when you want to stop it. A direct foreground start does not create a daemon
+record for `stop`.
+
+### Stop or restart a background daemon
+
+When you are finished with the background daemon, stop it with:
+
+```sh
 uv run claudex-gateway stop
 ```
 
-A successful background start prints
-`claudex-gateway started on http://127.0.0.1:8787` with the daemon pid and log
-path. An invalid configuration prints `configuration error: ...` and exits
-without starting; a daemon that exits during startup prints the last lines of
-its log.
-
-Starting is idempotent: when the port already answers with the same gateway
-version, the command reports the running instance and exits. That running
-instance keeps its configuration, so stop and start it to apply edited
+Starting in the background is idempotent: when the port already answers with
+the same gateway version, the command reports the running instance and exits.
+That instance keeps its configuration, so stop and start it to apply edited
 settings or environment variables (see [Configuration](configuration.md)).
 A different-version daemon left running across a package update is stopped
 and replaced automatically when its identity can be verified (any 0.4.0+
@@ -41,17 +62,17 @@ replacement fails without starting a new daemon.
 Forced termination interrupts in-flight requests: clients may need to retry,
 and upstream work may continue even after the gateway exits. Manual `stop`
 remains graceful-only and reports failure after 10 seconds without forcing
-termination; foreground shutdown is unchanged. A port occupied by something
-else fails loudly. The background log file is rewritten on every start.
+termination. A port occupied by something else fails loudly. The background
+log file is rewritten each time the launcher starts a new daemon.
 
-`stop` (and the automatic stale-daemon replacement) verifies the daemon's
-identity before sending any signal: the pid, host, port, and per-start nonce
-recorded in `~/.claudex/gateway.pid` must match what the running gateway
-reports on `GET /api/hello`. A record that cannot be verified — the bare-pid
-file of a pre-0.4 install, a corrupt record, or a pid that no longer answers
-as the recorded gateway — is never signaled; the command explains what to
-stop manually instead (a one-time step when upgrading from 0.3.x). This
-prevents signaling a process solely because it inherited a recorded pid.
+Both `stop` and automatic replacement verify the daemon's identity before
+shutdown. The host and port in `~/.claudex/gateway.pid` tell the launcher
+where to send `GET /api/hello` (via loopback for a wildcard bind address).
+The `pid` and per-start `nonce` in the response must match the record. A PID
+alone is not enough because the operating system can reuse it. The launcher
+refuses to terminate a process if the record is corrupt, contains only a PID
+(pre-0.4), or cannot be matched to a running gateway. When upgrading from
+0.3.x, stop the old gateway manually.
 
 ### From the macOS release
 
