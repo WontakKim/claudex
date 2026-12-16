@@ -644,34 +644,44 @@ async function main() {
 
   // Entry-path exclusions: nodes never invoke blank-canvas creation, and the
   // native menu stays available on them.
-  document.getElementById("layer").parentNode = boardEl;
+  const layer = document.getElementById("layer");
+  layer.parentNode = boardEl;
   const nodeStub = document.createElement("div");
   nodeStub.className = "node tgt";
-  document.getElementById("layer").appendChild(nodeStub);
+  layer.appendChild(nodeStub);
   nodeStub.dispatchEvent({type: "dblclick", bubbles: true});
   const nodeDblclickHidden = modelPicker.hidden;
   const nodeContextmenuNative = nodeStub.dispatchEvent({type: "contextmenu", bubbles: true});
 
-  // Contextual staging: reset the draft through the real Discard path, then
-  // capture the invocation y through the live pan and zoom (clientY 320 with
-  // pan.y 20 and zoom 2 lands at graph y 150); a second node near the same
-  // lane is nudged clear of the first.
-  document.getElementById("discardbtn").click();
-  context.pan = {x: 40, y: 20};
-  context.zoom = 2;
-  const blankContextmenuPrevented = !boardEl.dispatchEvent({type: "contextmenu", clientY: 320});
-  const contextmenuEntry = modelPicker.dataset.entry;
-  modelQuery.value = "manual-at-y";
-  modelQuery.dispatchEvent({type: "input", bubbles: true});
-  modelQuery.dispatchEvent({type: "keydown", key: "Enter", bubbles: true});
-  const contextualFirst = context.DIR.targets.map(({id, y}) => ({id, y}));
-  boardEl.dispatchEvent({type: "dblclick", clientY: 330});
-  const dblclickEntry = modelPicker.dataset.entry;
-  modelQuery.value = "manual-second-y";
-  modelQuery.dispatchEvent({type: "input", bubbles: true});
-  modelQuery.dispatchEvent({type: "keydown", key: "Enter", bubbles: true});
-  const contextualSecondY = context.DIR.targets
-    .find((target) => target.id === `${connectedName}:manual-second-y`)?.y;
+  // Render replaces the nodes on each commit. Only the current targets can
+  // supply a layout measurement for the next contextual placement.
+  layer.querySelectorAll = selector => selector === ".node"
+    ? Array.from(layer.children).filter(node => node.isConnected && node.classList.contains("node")) : [];
+  const renderedTargets = () => layer.querySelectorAll(".node").filter(node => node.classList.contains("tgt"));
+  layer.querySelector = selector => selector === ".node.tgt" ? renderedTargets()[0] : null;
+  const targetPositions = () => context.DIR.targets.map(({id, y}) => ({id, y}));
+  const contextual = [];
+  for (const targetHeight of [0, 72]) {
+    document.getElementById("discardbtn").click();
+    context.pan = {x: 40, y: 20};
+    context.zoom = 2;
+    const blankContextmenuPrevented = !boardEl.dispatchEvent({type: "contextmenu", clientY: 320});
+    const contextmenuEntry = modelPicker.dataset.entry;
+    modelQuery.value = "manual-at-y";
+    modelQuery.dispatchEvent({type: "input", bubbles: true});
+    modelQuery.dispatchEvent({type: "keydown", key: "Enter", bubbles: true});
+    const first = targetPositions();
+    renderedTargets().forEach(node => { node.offsetHeight = targetHeight; });
+    boardEl.dispatchEvent({type: "dblclick", clientY: 330});
+    const dblclickEntry = modelPicker.dataset.entry;
+    modelQuery.value = "manual-second-y";
+    modelQuery.dispatchEvent({type: "input", bubbles: true});
+    modelQuery.dispatchEvent({type: "keydown", key: "Enter", bubbles: true});
+    contextual.push({
+      targetHeight, blankContextmenuPrevented, contextmenuEntry, dblclickEntry,
+      first, second: targetPositions(),
+    });
+  }
   context.pan = {x: 0, y: 0};
   context.zoom = 1;
 
@@ -715,6 +725,18 @@ async function main() {
     isDirty: applyBar.classList.contains("dirty"),
   };
 
+  // The second suggestion is not the keyboard selection when the chooser opens.
+  nodeAddButton.click();
+  modelOptions.children[1].click();
+  const optionClick = {
+    addedTargets: context.addedTargets.slice(),
+    closed: modelPicker.hidden,
+    mapping: {...context.DIR.mapping},
+    counts: context.draftCounts(),
+    isDirty: applyBar.classList.contains("dirty"),
+  };
+  document.getElementById("discardbtn").click();
+
   // Leaving the Router tab closes the chooser, and a late catalog callback
   // for a still-selected provider must not reopen it.
   nodeAddButton.click();
@@ -733,9 +755,18 @@ async function main() {
   const lateCallbackNoReopen = modelPicker.hidden;
   context.setTab("map");
 
+  context.setProviderVisibility({providers: {kimi: {status: "ok"}, grok: {status: "error", required: false}}});
+  document.getElementById("usage-body-grok").innerHTML = "previous Grok usage";
   context.fetchUsage();
   await Promise.resolve();
   await Promise.resolve();
+  const bulkUsage = {
+    hiddenCards: ["kimi", "grok"].filter(provider =>
+      document.getElementById(`card-${provider}`).classList.contains("provider-hidden")),
+    providerOptions: Array.from(providerSelect.children, option => option.value),
+    bodies: Object.fromEntries(["claude", "codex", "kimi", "grok"].map(provider =>
+      [provider, document.getElementById(`usage-body-${provider}`).innerHTML])),
+  };
 
   const gptProSessionStates = {};
   context.renderGptProSession({
@@ -2481,6 +2512,7 @@ async function main() {
       accountCooldownScopes,
       accountUsageStates,
       cooldownReset,
+      bulkUsage,
       usageRendering,
       gptProConcurrencyStates,
       gptProSessionStates,
@@ -2500,17 +2532,12 @@ async function main() {
         catalogAfterResolution,
         cataloglessState,
         stagingState,
-        contextual: {
-          contextmenuEntry,
-          first: contextualFirst,
-          dblclickEntry,
-          secondId: `${connectedName}:manual-second-y`,
-          secondY: contextualSecondY,
-        },
+        optionClick,
+        contextual,
         guards: {
           nodeDblclickHidden,
           nodeContextmenuNative,
-          blankContextmenuPrevented,
+          blankContextmenuPrevented: contextual.every(row => row.blankContextmenuPrevented),
           rightButtonNoPan,
           leftButtonPan,
         },

@@ -489,12 +489,8 @@ def _create_test_client(
     custom_client: type = FakeOpenAICompatibleClient,
     base_url: str = "http://testserver",
 ) -> TestClient:
-    # T-9's lifespan acquires the process-lifetime claude account pool lease
-    # (paths.runtime_dir() == Path.home() / ".claudex") for every routing
-    # mode, so a naive lifespan test run against the REAL HOME would contend
-    # with a live claudex-gateway daemon holding that lock (G-6). Isolate
-    # HOME to this test's own tmp_path before the lifespan ever runs, unless
-    # the caller already isolated it to somewhere else first.
+    # Every routing mode takes the pool lease during startup. Isolate HOME
+    # before the lifespan starts unless the caller already did so.
     if Path.home() == _REAL_HOME:
         monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(server, "CodexAuthManager", codex_auth)
@@ -2925,10 +2921,7 @@ class TestAdminClaudeRoutingApi:
     def test_put_balanced_with_unknown_keys_is_rejected(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        # "balanced" is a fully valid mode now (T-10); a future-shaped
-        # document still reports the real "unknown keys" reason, not a stale
-        # "not implemented" one, and the exact mode-envelope shape is
-        # unchanged.
+        # "balanced" is a valid mode value, not an allowed top-level key.
         with self._admin_client(monkeypatch, tmp_path) as client:
             response = client.put(
                 "/admin/providers/claude/pool/routing",
@@ -4262,8 +4255,6 @@ def test_dashboard_settings_tab_leads_and_holds_compaction(
         page.index('class="rail-item on"')
         < page.index('id="compaction-card"')
     )
-    # The compaction row sits inside the Settings section (before the next
-    # sibling section), not in Status where it used to render.
     assert (
         page.index('id="tab-settings"')
         < page.index('id="compaction-card"')
@@ -4291,11 +4282,9 @@ def test_dashboard_optional_providers_hidden_until_detected(
     assert 'id="card-codex"' not in page
     assert "function setProviderVisibility(" in javascript
     assert 'info.status==="ok"||info.required===true' in javascript
-    # The quick-add provider select builds optional providers hidden too:
-    # options follow PROVIDER_VISIBLE, and a visibility change refreshes them.
+    # Visibility gates the chooser and card rendering, not the built-in
+    # probes run by an unfiltered GET /admin/usage.
     assert "function renderProviderOptions(){" in javascript
-    assert "PROVIDER_VISIBLE[p]!==false" in javascript
-    # Bulk usage refresh only probes visible cards.
     assert "PROVIDER_VISIBLE[p]!==false" in javascript
 
 
@@ -4307,8 +4296,7 @@ def test_dashboard_plan_and_credits_read_inside_the_card(
         page = sources["html"]
         javascript = sources["javascript"]
 
-    # Plan and credit chips used to crowd the card headings; both now read as
-    # part of the card they qualify, so the hooks and the chip style are gone.
+    # Plan and credit details belong in the card body, not the heading.
     assert all("usage-chips" not in source for source in sources.values())
     assert all("uplan" not in source for source in sources.values())
     for provider in ("Claude", "Codex", "Kimi"):
@@ -4347,9 +4335,7 @@ def test_dashboard_status_cards_load_as_skeletons(
         stylesheet = sources["css"]
         javascript = sources["javascript"]
 
-    # The cards used to render a one-line "Checking…" status that loaded content
-    # then pushed apart. They now ship a skeleton of the same shape instead,
-    # so nothing moves when the probes answer.
+    # Skeletons reserve space while the status and usage requests are pending.
     assert all("Checking…" not in source for source in sources.values())
     assert 'class="sk"' in page
     # A skeleton carries the text it stands in for, painted transparent, so
@@ -4387,8 +4373,7 @@ def test_dashboard_serves_canvas_quick_add_with_stable_hooks(
         < router.index('class="board" id="board"')
         < router.index('id="model-picker"')
     )
-    # No persistent above-canvas provider toolbar: creation moved onto the
-    # canvas itself.
+    # Quick-add belongs on the canvas, not in a persistent toolbar.
     assert "addtoolbar" not in page
     for legacy_id in ("add-prov", "add-model", "add-catalog", "add-go"):
         assert f'id="{legacy_id}"' not in page
@@ -4515,18 +4500,16 @@ def test_hello_reports_auth_required_without_leaking_the_token(
     assert "secret-token-value" not in response.text
 
 
-def test_dashboard_keeps_the_local_token_in_memory_only(
+def test_dashboard_bearer_header_avoids_web_storage_and_document_cookie(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
         sources = _dashboard_sources(client)
         page = sources["javascript"]
 
-    # The dashboard bootstraps from the safe hello flag and attaches the
-    # bearer token to admin calls from a closure variable only.
+    # The classic script holds localToken in a global variable, not Web Storage.
     assert "local_auth_required" in page
     assert '"Authorization":"Bearer "+localToken' in page
-    # The token must never be persisted or interpolated anywhere durable.
     assert "localStorage" not in page
     assert "sessionStorage" not in page
     assert "document.cookie" not in page
@@ -4569,13 +4552,7 @@ def test_dashboard_board_shows_only_referenced_targets(
 
 
 def _compaction_section(page: str) -> str:
-    """Slice out only the Compaction card's own markup, by its own markers.
-
-    `claude-haiku` must never appear as a curated compaction option, but the
-    Router tab's `CLAUDE_KEYS` array legitimately mentions bare "haiku"
-    elsewhere in the same document — so absence has to be asserted against
-    this scoped slice, never the whole page.
-    """
+    """Scope curated model checks to the Compaction card, not other tabs."""
     start = page.index("<!-- compaction-section:start -->")
     end = page.index("<!-- compaction-section:end -->")
     return page[start:end]
@@ -4639,9 +4616,7 @@ def test_dashboard_compaction_options_in_pinned_order_without_haiku(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
-        sources = _dashboard_sources(client)
-        page = sources["html"]
-        javascript = sources["javascript"]
+        page = _dashboard_sources(client)["html"]
 
     section = _compaction_section(page)
     assert (
@@ -4652,10 +4627,6 @@ def test_dashboard_compaction_options_in_pinned_order_without_haiku(
         < section.index(">Custom<")
     )
     assert "claude-haiku" not in section
-    # The literal string still exists in the JavaScript asset (see
-    # compactionDraftFromModel's own comment), proving this is a scoped
-    # assertion and not a whole-dashboard absence check.
-    assert "claude-haiku" in javascript
 
 
 def test_dashboard_compaction_custom_input_labeled_unverified(
@@ -4699,12 +4670,10 @@ def test_dashboard_compaction_fetched_in_parallel_boot_sequence(
     assert 'jfetch("/admin/settings/compaction")' in parallel_calls
 
 
-def test_dashboard_compaction_diagnostics_ui_removed_by_design(
+def test_dashboard_omits_compaction_reroute_diagnostics(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # The Settings redesign dropped the last-reroute record from the page:
-    # diagnostics stay reachable through GET /admin/settings/compaction only. Guard
-    # against the UI quietly returning.
+    # The API and CLI expose reroute diagnostics, not the Settings card.
     with _create_test_client(monkeypatch, tmp_path) as client:
         sources = _dashboard_sources(client)
         page = sources["html"]
@@ -4958,10 +4927,8 @@ def test_dashboard_routing_section_wires_endpoint(
 def test_dashboard_accounts_surface_pool_usage_freshness(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Balanced-mode usage reads are cache-only (T-13): the accounts screen
-    # renders pool/status's usage_freshness chip plus each window's
-    # pool/usage observation age/source, and a queued manual refresh renders
-    # its own indication instead of claiming a completed refresh.
+    # A queued refresh is not a fresh observation. The accounts screen
+    # distinguishes it from pool freshness and each window's age and source.
     with _create_test_client(monkeypatch, tmp_path) as client:
         sources = _dashboard_sources(client)
         page = sources["javascript"]
