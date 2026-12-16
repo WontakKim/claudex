@@ -4754,53 +4754,6 @@ def test_dashboard_compaction_409_branch_refreshes_via_get_not_error_body(
     assert "renderCompactionState(g.body)" in apply_fn
 
 
-def test_dashboard_compaction_409_refresh_failure_stays_locked(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # If the post-409 refresh GET itself fails or returns a malformed
-    # envelope, its body must not be rendered as state and the card must
-    # remain locked.
-    with _create_test_client(monkeypatch, tmp_path) as client:
-        sources = _dashboard_sources(client)
-        page = sources["javascript"]
-
-    shared_apply = _lockable_apply_fn(page)
-    apply_fn = _compaction_apply_fn(page)
-
-    # All refresh invariants live inside the 409 branch itself: refresh, then
-    # the freshness guard, then the ONLY adopt in the branch, then a failure
-    # arm that re-locks and re-renders instead of adopting the malformed body.
-    branch_start = shared_apply.index("r.status===409")
-    branch_end = shared_apply.index("if(!r.ok){", branch_start)
-    locked_branch = shared_apply[branch_start:branch_end]
-    refresh_at = locked_branch.index("config.refresh()")
-    fresh_guard_at = locked_branch.index("if(config.isFresh(g)){", refresh_at)
-    adopt_at = locked_branch.index("config.adopt(g)", fresh_guard_at)
-    assert locked_branch.index("config.adopt(") == adopt_at
-    assert locked_branch.count("config.adopt(") == 1
-    failure_arm = locked_branch[adopt_at:]
-    assert "config.lock()" in failure_arm
-    assert "config.render()" in failure_arm
-    # The compaction wrapper routes through the shared helper and binds the
-    # envelope guard to isFresh and the state renderer to adopt, so a
-    # malformed refresh can never reach renderCompactionState.
-    assert "applyLockableSetting({" in apply_fn
-    is_fresh_body = apply_fn[
-        apply_fn.index("isFresh:function(g){") : apply_fn.index("adopt:function(g){")
-    ]
-    assert "g.ok" in is_fresh_body
-    assert 'typeof g.body.env_locked==="boolean"' in is_fresh_body
-    adopt_body = apply_fn[
-        apply_fn.index("adopt:function(g){") : apply_fn.index("envName:")
-    ]
-    assert "renderCompactionState(g.body)" in adopt_body
-    assert "lock:function(){COMP.locked=true}" in apply_fn
-    locked_sources = shared_apply + apply_fn
-    assert "r.body.model" not in locked_sources
-    assert "r.body.env_locked" not in locked_sources
-    assert "r.body.last_reroute" not in locked_sources
-
-
 def _codex_section(page: str) -> str:
     start = page.index("<!-- codex-section:start -->")
     end = page.index("<!-- codex-section:end -->")

@@ -1305,7 +1305,8 @@ function applyCompaction(){
     lock:function(){COMP.locked=true},
     render:renderCompaction,
     isFresh:function(g){return g.ok&&g.body&&typeof g.body.env_locked==="boolean"&&
-      "model" in g.body&&"last_reroute" in g.body},
+      (g.body.model===null||typeof g.body.model==="string")&&
+      typeof g.body.last_reroute==="object"&&!Array.isArray(g.body.last_reroute)},
     adopt:function(g){renderCompactionState(g.body)},
     envName:COMP.envName,
     name:"Compaction",

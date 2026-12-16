@@ -2033,6 +2033,41 @@ def test_lockable_save_allows_later_intentional_save_only_after_unlocked_settlem
         assert row["later"]["locked"] is False
 
 
+@pytest.mark.parametrize("outcome", [
+    "refresh-wrong-model", "refresh-wrong-reroute", "refresh-array-reroute", "refresh-wrong-lock",
+    "refresh-missing-model", "refresh-missing-reroute", "refresh-http-envelope",
+])
+def test_dashboard_compaction_409_refresh_failure_stays_locked(
+    dashboard_runtime_result: dict[str, Any], outcome: str,
+) -> None:
+    row = next(row for row in dashboard_runtime_result["lockableSaveStates"]
+               if (row["setting"], row["outcome"]) == ("compaction", outcome))
+    assert len(row["requestsBeforeLater"]) == 2
+    assert row["requestsBeforeLater"][0]["options"]["method"] == "PUT"
+    assert row["requestsBeforeLater"][-1] == {"url": "/admin/settings/compaction", "options": None}
+    assert "LOCKED" in row["refreshPending"]["toast"]
+    for phase in ("refreshPending", "after", "later"):
+        state = row[phase]
+        assert state["live"] == row["initial"]
+        assert state["locked"] is state["cardLocked"] is True
+        assert state["providerDisabled"] is True
+        assert state["selectDisabled"] is state["customDisabled"] is state["buttonDisabled"] is True
+    assert "Could not load current state" in row["after"]["toast"]
+    assert row["requests"] == row["requestsBeforeLater"]
+
+
+def test_dashboard_compaction_409_refresh_accepts_disabled_model_with_reroute_history(
+    dashboard_runtime_result: dict[str, Any],
+) -> None:
+    row = next(row for row in dashboard_runtime_result["lockableSaveStates"]
+               if (row["setting"], row["outcome"]) == ("compaction", "conflict-disabled"))
+    assert row["refreshPending"]["locked"] is True
+    assert row["refreshPending"]["live"] is not None
+    assert row["after"]["live"] is None
+    assert row["after"]["locked"] is row["after"]["selectDisabled"] is False
+    assert row["later"]["live"] == row["laterValue"]
+
+
 @pytest.mark.parametrize("setting", ["compaction", "routing"])
 def test_lockable_save_initial_env_lock_survives_events_and_direct_button_changes(
     dashboard_runtime_result: dict[str, Any], setting: str,

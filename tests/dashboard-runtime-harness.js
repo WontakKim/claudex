@@ -2295,15 +2295,30 @@ async function main() {
 
   const lockableSaveStates = [];
   const flushLockableSaves = async () => { for (let index = 0; index < 12; index++) await Promise.resolve(); };
+  const compactionRefreshes = {
+    "refresh-wrong-model": {ok: true, status: 200, body: {model: 42, env_locked: false, last_reroute: null}},
+    "refresh-wrong-reroute": {ok: true, status: 200, body: {model: "claude:fresh", env_locked: false, last_reroute: false}},
+    "refresh-array-reroute": {ok: true, status: 200, body: {model: "claude:fresh", env_locked: false, last_reroute: []}},
+    "refresh-wrong-lock": {ok: true, status: 200, body: {model: "claude:fresh", env_locked: 0, last_reroute: null}},
+    "refresh-missing-model": {ok: true, status: 200, body: {env_locked: false, last_reroute: null}},
+    "refresh-missing-reroute": {ok: true, status: 200, body: {model: "claude:fresh", env_locked: false}},
+    "refresh-http-envelope": {ok: false, status: 503, body: {model: "claude:fresh", env_locked: false, last_reroute: null}},
+    "conflict-disabled": {ok: true, status: 200, body: {model: null, env_locked: false, last_reroute: {
+      outcome: "rerouted", timestamp: "2026-01-01T00:00:00Z", target_model: "save-initial",
+      mapped_model: "codex:mapped", estimated_prompt_tokens: 1200, context_window: 8192, detail: null,
+    }}},
+  };
   for (const setting of ["compaction", "routing"]) {
-    for (const outcome of ["success", "success-locked", "http", "network", "conflict-unlocked", "conflict-locked", "refresh-http", "refresh-malformed", "refresh-network", "initial-locked"]) {
+    const outcomes = ["success", "success-locked", "http", "network", "conflict-unlocked", "conflict-locked", "refresh-http", "refresh-malformed", "refresh-network", "initial-locked"];
+    if (setting === "compaction") outcomes.push(...Object.keys(compactionRefreshes));
+    for (const outcome of outcomes) {
       const saveDocument = new FakeDocument(html);
       const saveContext = Object.assign({}, context, {document: saveDocument});
       vm.createContext(saveContext);
       vm.runInContext(source, saveContext, {filename: javascriptPath});
       const isCompaction = setting === "compaction";
       const endpoint = isCompaction ? "/admin/settings/compaction" : "/admin/providers/claude/pool/routing";
-      const initial = isCompaction ? null : "disabled";
+      const initial = outcome in compactionRefreshes ? "claude:save-initial" : isCompaction ? null : "disabled";
       const first = isCompaction ? "claude:save-first" : "fallback";
       const next = isCompaction ? "claude:save-next" : "balanced";
       const select = saveDocument.getElementById(isCompaction ? "comp-select" : "routing-select");
@@ -2348,6 +2363,7 @@ async function main() {
         locked: isCompaction ? saveContext.COMP.locked : saveContext.ROUTING.locked,
         buttonDisabled: button.disabled, buttonText: button.textContent,
         selectDisabled: select.disabled, customDisabled: custom.disabled,
+        providerDisabled: saveDocument.getElementById("comp-provider").disabled,
         cardLocked: saveDocument.getElementById(isCompaction ? "compaction-card" : "routing-card").classList.contains("locked"),
         requestCount: requests.length, toast: saveDocument.getElementById("toast")?.innerHTML || "",
       });
@@ -2384,6 +2400,7 @@ async function main() {
         if (outcome === "refresh-http") refreshResponse.resolve({ok: false, status: 503, body: {error: {message: "refresh unavailable"}}});
         else if (outcome === "refresh-malformed") refreshResponse.resolve({ok: true, status: 200, body: {env_locked: false}});
         else if (outcome === "refresh-network") refreshResponse.reject(new Error("GET disconnected"));
+        else if (outcome in compactionRefreshes) refreshResponse.resolve(compactionRefreshes[outcome]);
         else refreshResponse.resolve(createSettingsEnvelope(next, outcome === "conflict-locked"));
         await flushLockableSaves();
       }
