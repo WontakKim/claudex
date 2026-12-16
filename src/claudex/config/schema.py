@@ -47,7 +47,6 @@ SETTINGS_KEYS: dict[str, str] = {
     # (or a resolved empty string) means the feature is disabled — there is no
     # separate "enabled" flag.
     "codex.service_tier": "CLAUDEX_CODEX_SERVICE_TIER",
-    # The GPT Pro variable keeps its pre-existing unprefixed name.
     "gptpro.max_concurrent_asks": "GPTPRO_MAX_CONCURRENT_ASKS",
     "codex_home": "CODEX_HOME",
     "grok_home": "GROK_HOME",
@@ -58,16 +57,11 @@ SETTINGS_KEYS: dict[str, str] = {
     # oversized compaction requests. An absent key or resolved empty string
     # disables the feature — there is no separate "enabled" flag.
     "compaction.model": "CLAUDEX_COMPACTION_MODEL",
-    # Opt-in: which registered Claude account serves Anthropic passthrough
-    # traffic. Absence of the key (or a resolved empty string) means
-    # passthrough forwards the client's own credentials untouched.
+    # An absent or empty serving pin leaves client credentials in use
+    # unless the relay is in "balanced" mode.
     "claude_account.id": "CLAUDEX_CLAUDE_ACCOUNT_ID",
-    # Multi-account routing policy for the managed Anthropic relay, as a
-    # JSON document like {"mode": "fallback"}. Absence of the key (or a
-    # resolved empty env string) means "disabled" — single-account serving
-    # with rate limits relayed verbatim. "fallback" fails over across the
-    # registered pool in order; "balanced" spreads sessions across the pool
-    # by weighted HRW (design v2) via ClaudeBalancedRuntime.
+    # The routing policy defaults to "disabled". "fallback" needs a pin
+    # to use the registered pool; "balanced" uses the pool with or without one.
     "claude_account.routing": "CLAUDEX_CLAUDE_ACCOUNT_ROUTING",
 }
 
@@ -485,12 +479,10 @@ class ClaudeAccountRoutingPolicy:
 def parse_claude_account_routing(value: object) -> ClaudeAccountRoutingPolicy:
     """Parse a claude_account.routing value into its routing policy.
 
-    The setting is a policy document — {"mode": "fallback"} — so a mode can
-    carry its own config without renaming the key. The settings file holds the
-    document itself; the environment variable holds it JSON-encoded, with an
-    empty string meaning disabled like the other opt-in settings. "balanced"
-    is the weighted-HRW pool-wide routing mode (design v2), constructed and
-    persisted the same way as "fallback".
+    The settings file holds a policy document such as {"mode": "fallback"};
+    the environment variable holds it JSON-encoded, with an empty string
+    meaning disabled. `include_local_login` defaults to true and affects
+    only "balanced" mode.
     """
     if isinstance(value, str):
         if not value:

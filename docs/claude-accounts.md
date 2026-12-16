@@ -7,9 +7,18 @@ launch `claude`: it instead imports an already-completed login from `<dir>`,
 which must be the exact config-directory string used at that login (on
 macOS this selects a Keychain item scoped to that exact string — no `~`
 expansion, trailing-slash cleanup, or other path canonicalization).
-Interactive capture supports Claude Code builds that use scoped Keychain
-credential storage (2.1+) and fails cleanly otherwise. It is POSIX-only in
-this version — on Windows, always use `--from <dir>` instead.
+
+**Before starting a login on macOS**, use a Claude Code build that stores
+credentials in a Keychain item scoped to the config directory. An incompatible
+build can replace the machine's existing Claude Code login even if capture
+fails. The gateway checks for this change on a best-effort basis after a
+failed capture and cannot restore the previous login. Check your account even
+if you see no warning; if it changed, run `claude` in a terminal and sign in
+again with the original account.
+
+Interactive `account add` requires a POSIX terminal. On native Windows,
+`--from <dir>` skips the interactive step but is not a workaround: saving
+the account requires `os.fchmod`, which is unavailable there.
 
 `account add --from` copies the source login credentials; future refreshes of
 that copy are not coordinated with the source CLI. Avoid independently using
@@ -39,9 +48,9 @@ uv run claudex-gateway account add --from <dir>    # import an existing login
 uv run claudex-gateway account list
 uv run claudex-gateway account remove <id>         # prompts for confirmation
 uv run claudex-gateway account remove <id> --yes   # skips the confirmation prompt
-uv run claudex-gateway account use <id|email>      # serve passthrough with this account
-uv run claudex-gateway account use off             # back to forwarding client credentials
-uv run claudex-gateway account use                 # show the current selection
+uv run claudex-gateway account use <id|email>      # set the serving pin
+uv run claudex-gateway account use off             # clear the pin without changing routing mode
+uv run claudex-gateway account use                 # show the current pin
 ```
 
 Captured credentials are stored under `~/.claudex/accounts/claude/`: one
@@ -56,10 +65,11 @@ collides only with another account that also has none, never with one
 that has an `organizationUuid` set. `account remove <id>` deletes that
 account's local copy only — it does not revoke the OAuth grant at
 Anthropic, which stays valid until revoked from Anthropic's own account
-settings. The CLI removes even the account selected by `account use`;
-passthrough then fails until you select another account. The dashboard
-refuses to remove the selected account (`409`) until the selection is
-cleared.
+settings. The dashboard refuses to remove the pinned account (`409`) until
+you clear the pin. The CLI can remove it without clearing the pin. With
+routing disabled, that stale pin causes `503` responses. `fallback` can
+still use other ready registered accounts, and `balanced` does not depend
+on the pin.
 
 ## Serving with a registered account (`account use`)
 
@@ -85,12 +95,11 @@ channel decision table as `compact`: a confirmed running daemon is updated
 live through the `/admin/providers/claude/pool/serving` endpoint (no
 restart needed), a settings-file write is used only when no live daemon can
 be confirmed, and an ambiguous probe refuses to apply changes.
-`account use off` clears the pin via `DELETE` and returns to the default:
-client credentials forwarded untouched. Balanced routing is the exception: it
-serves from the account pool whether or not an account is selected (see
-[Balanced routing](#balanced-routing-across-the-pool)). Clearing the pin does
-not unregister the account or exclude it from balanced routing; registered
-ready accounts can continue to serve requests.
+`account use off` clears the pin (`DELETE` on a running daemon) without
+unregistering the account. With no pin, `disabled` and `fallback` forward
+the client's credentials. [Balanced routing](#balanced-routing-across-the-pool)
+continues to use the pool, which can still include the previously pinned
+account and the [local Claude Code login](#local-claude-code-login).
 
 ```sh
 curl http://127.0.0.1:8787/admin/providers/claude/pool/serving
@@ -108,16 +117,16 @@ the environment.
 
 Caveats to accept consciously:
 
-- Quota and billing land on the selected account, not the client's own
-  subscription, and Anthropic's response rate-limit headers (and the CLI's
-  usage display) reflect the serving account.
-- If the selected account is removed or its refresh token becomes invalid,
-  passthrough fails with a clear gateway 503 — there is never a silent
-  fallback to client credentials. If Anthropic still rejects a freshly
-  refreshed token, that request fails with `401` and later requests get the
-  503. Re-add the account or run `account use off`. (With the `fallback`
-  routing mode enabled — see the next section — the remaining ready accounts
-  serve instead.)
+- Quota, billing, and Anthropic's rate-limit headers follow the account that
+  serves the request, not necessarily the pin or the client's own login.
+  This can be another registered account or, in `balanced` mode, the local
+  Claude Code login. The CLI's usage display is not a pool-wide reading.
+- With routing disabled and a pin set, a missing account or one that needs
+  a new login returns `503`. If Anthropic rejects the token after a refresh,
+  the client sees `401` for that request. Sign in again, select another
+  account, or clear the pin and supply valid client credentials. Neither
+  `fallback` with a pin nor `balanced` silently switches to client
+  credentials if the pool fails.
 - Native Claude destinations for the
   [compaction reroute](compaction.md#compaction-reroute) use only eligible
   credential headers sent by the client; registered-account OAuth credentials
@@ -134,18 +143,14 @@ Caveats to accept consciously:
 
 ## Ordered fallback across registered accounts
 
-Multi-account routing is an explicit opt-in, off by default: with the
-routing mode `disabled`, only the pinned serving account is used and a
-`429` relays to the client verbatim. Selecting the `fallback` mode turns
-the pin into the head of a fallback chain: every **ready** account is a
-pool member, ordered serving-account-first and then by registration time.
-Fallback needs a serving account from `account use`; without one,
-passthrough keeps forwarding client credentials.
-When the account being served with answers `429`, the gateway puts it on
-an in-memory cooldown, transparently retries the same request with the
-next account in the chain, and fails back automatically once the cooldown
-expires — the client never has to handle the rate limit itself as long as
-any account has quota left.
+Multi-account routing is off by default. In `disabled` mode, a pinned
+account serves alone and the gateway relays a `429` to the client.
+`fallback` needs a configured pin; without one, passthrough keeps forwarding
+client credentials. With a pin, the gateway tries ready registered accounts
+that are not cooling down, starting with the pinned account if available,
+then continuing in registration order. If an account returns `429`, the
+gateway puts it on an in-memory cooldown and retries with the next eligible
+account, if any. The pinned account regains priority once its cooldown expires.
 
 The mode is the `claude_account.routing` settings key — a policy document
 such as `{"mode": "fallback"}` with `mode` set to `disabled`, `fallback`, or
@@ -178,12 +183,13 @@ persistent, as described below.
 
 Boundaries to know:
 
-- Failover happens only in `fallback` mode, on a `429` or an account-specific
-  auth failure. A refresh that needs a new login, or a `401` that persists
-  after a forced refresh, also durably marks the account `needs-reauth`,
-  which excludes it until a re-login. Other upstream errors and network
-  failures are relayed as before — retrying a different account would not
-  help them.
+- `fallback` can try another registered account on a `429` or an
+  account-specific authentication failure, including for `count_tokens`.
+  `balanced` can also switch accounts for messages, but not for token
+  counts. Other upstream errors and network failures do not trigger failover.
+- When a registered account needs a new login or still receives `401` after
+  a forced refresh, the gateway tries to mark it `needs-reauth`. Accounts
+  in that state are excluded until you sign in again.
 - When every account is rate-limited, the client sees a real `429`: the last
   upstream rejection while probing, or a synthesized one with `Retry-After`
   once everything is already cooling (upstream is then not contacted at all).
@@ -230,11 +236,11 @@ account is ready.
 
 ## Balanced routing across the pool
 
-The `balanced` mode spreads Claude Code sessions across every ready
-registered account instead of waiting for a `429`. It does not need a
-serving account and never forwards client credentials, even after
-`account use off`. Selecting a serving account does not currently give it
-priority for initial balanced placement or ties.
+The `balanced` mode spreads Claude Code sessions across eligible registered
+accounts and, by default, the [local Claude Code login](#local-claude-code-login)
+instead of waiting for a `429`. It does not need a serving pin and never
+forwards client credentials, even after `account use off`. The serving pin
+does not give an account priority for initial balanced placement or ties.
 
 Account affinity is maintained per session and quota family: one assignment
 for Fable models and another for all other models. A mixed-model session can
@@ -242,24 +248,38 @@ therefore use different accounts. The session is identified by Claude Code's
 session id, or by a hash of the first user message when the request has none.
 A new assignment goes to an account picked at random, weighted toward accounts
 with more remaining quota for that family in their latest usage readings.
-Usage is polled in the background, with at most one upstream usage call
-every five minutes across the pool.
+
+The background poller schedules at most one account usage probe every five
+minutes across the pool. A probe can retry once after a `401`. Accounts
+without usage readings go first, so repeated failures can delay other
+accounts indefinitely.
 
 When the assigned account answers `429`, is already cooling down, was removed
-or needs a new login, or fails authentication, the gateway moves that
+or needs a new login, or fails authentication, the gateway tries to move that
 assignment to another eligible account. A family-specific migration does not
 by itself move the other family's assignment; account-wide failures or
 cooldowns can affect both families. As in fallback mode, migration happens
-only before any response byte reaches the client. A Fable-model `429` cools
-only the account's Fable models when fresh usage readings show the Fable
-weekly window exhausted while the five-hour and seven-day windows still have
-room; otherwise the whole account cools. Quota exhaustion returns the last
-real upstream `429`, or a synthesized `429` with `Retry-After` when every
-eligible account is already cooling. If accounts were attempted but all
-failed without a real quota `429`, the client gets the first actionable
-account failure unchanged: for example, `503` for unavailable authentication
-or `401` for rejection after a token refresh. If no account is ready to
-attempt, the client gets `503`.
+only before any response byte reaches the client.
+
+An upstream `429` on a Fable message cools only that account's Fable models
+until the Fable weekly reset if **all** of these conditions hold:
+
+- The Fable weekly, shared five-hour, and shared seven-day readings are all
+  present and at most 15 minutes old. The Fable weekly reset time must be
+  known. Every known reset time must still be in the future.
+- Adjusted usage is **at least 99%** for Fable weekly and **at most 70%**
+  for each shared window. For this check the gateway uses readings up to
+  five minutes old as reported and adds five percentage points to older
+  readings, capped at 100%.
+
+Otherwise the cooldown applies to the whole account.
+
+Quota exhaustion returns the last real upstream `429`, or a synthesized
+`429` with `Retry-After` when every eligible account is already cooling.
+If accounts were attempted but all failed without a real quota `429`, the
+client gets the first actionable account failure unchanged: for example,
+`503` for unavailable authentication or `401` for rejection after a token
+refresh. If no account is ready to attempt, the client gets `503`.
 Token counting follows the assignment for the request's quota family when
 one already exists, but never migrates an assignment or retries another account.
 
@@ -303,9 +323,11 @@ new usage check. Existing in-process cache results remain authoritative when
 balanced routing is re-enabled. An account awaiting its first usage result returns
 `status: "pending"`, displayed as **Waiting for first usage observation**, rather
 than a fetch failure. Actual probe failures remain errors. Add `?refresh` to
-queue a rate-limited poll; it does not fetch inline or bypass the shared usage-API
-cooldown. Wait for the scheduled poll and reopen the account view to see its
-result; the page does not automatically poll for updates.
+request a rate-limited poll. Check `queued` for each ready account: an
+already pending request stays queued, but the global rate limit can block
+new requests. Refresh does not fetch inline or bypass the shared usage-API
+cooldown. Reopen the account view to check for updated readings; the page
+does not automatically poll for updates.
 
 ### Local Claude Code login
 

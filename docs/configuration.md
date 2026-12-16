@@ -19,22 +19,22 @@ The other GPT Pro scheduler variables are environment-only; see
 | --- | --- | --- |
 | `CLAUDEX_HOST` | `127.0.0.1` | Bind address |
 | `CLAUDEX_PORT` | `8787` | Bind port |
-| `CLAUDEX_MODEL_MAP` | empty | JSON mapping of Claude names, exact or substring, to provider-prefixed target models — built-in prefixes are `codex:`, `kimi:`, and `grok:`, and each configured custom-provider name adds another prefix; unmapped models are relayed verbatim to Anthropic |
+| `CLAUDEX_MODEL_MAP` | empty | JSON mapping of Claude names, exact or substring, to provider-prefixed target models — built-in prefixes are `codex:`, `kimi:`, and `grok:`, and each configured custom-provider name adds another prefix. Unmapped requests go to Anthropic with [incompatible server-tool history](model-mapping.md#server-tool-history-across-backends) replayed as text. |
 | `CLAUDEX_CONTEXT_WINDOW_MAP` | empty | JSON mapping of exact provider-prefixed model targets to positive integer context-window overrides; an override takes precedence over that provider's catalog value, e.g. `{"codex:gpt-5.6-sol": 872000}` |
 | `CLAUDEX_CUSTOM_PROVIDERS` | empty | JSON-encoded document containing `openai_compatible` and/or `anthropic_compatible` named providers; an empty string means no custom providers. See [Custom providers](custom-providers.md#custom-providers) |
 | `CLAUDEX_MODEL_REASONING_EFFORT_MAP` | empty | `model_reasoning_effort_map` setting: ordered JSON object mapping exact `<provider>:<upstream-model-id>` targets or opt-in `^<provider>:<model-pattern>` Python regex selectors (configured custom `openai_compatible` providers only) to effort-remapping objects (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). First matching selector chooses its whole map in declaration order; missing efforts fall back only to the provider's `reasoning_effort_map` with one-pass lookup; read at startup (restart required). See [Target-scoped reasoning policies](custom-providers.md#target-scoped-reasoning-policies) |
 | `CLAUDEX_MODEL_REASONING_SUMMARY_MAP` | empty | `model_reasoning_summary_map` setting: ordered JSON object mapping exact `<provider>:<upstream-model-id>` targets or opt-in `^<provider>:<model-pattern>` Python regex selectors (configured custom `openai_compatible` providers only) to strict JSON booleans (`true`/`false`). First matching selector wins in declaration order: `false` omits only `reasoning.summary` when present, while `true` or no match preserves default behavior; read at startup (restart required). See [Target-scoped reasoning policies](custom-providers.md#target-scoped-reasoning-policies) |
 | `CLAUDEX_REASONING_EFFORT` | derived | Force `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` instead of deriving the effort from each Claude request. Applies to Responses routes: Codex, Grok, and OpenAI-compatible custom providers; Grok narrows it to `low`/`medium`/`high` |
 | `CLAUDEX_CODEX_SERVICE_TIER` | unset | `codex.service_tier` setting: `fast` or `ultrafast` selects an accelerated tier only for models whose authenticated catalog advertises it; unset or empty keeps Standard. See [Codex tiers](providers.md#fast-mode) |
-| `GPTPRO_MAX_CONCURRENT_ASKS` | `2` | `gptpro.max_concurrent_asks` setting: integer 1–10 ask-tab concurrency for the GPT Pro MCP runtime; out-of-range or non-integer values abort the boot; editable at runtime through the dashboard and `PUT /admin/settings/gptpro` |
+| `GPTPRO_MAX_CONCURRENT_ASKS` | `2` | `gptpro.max_concurrent_asks` setting: maximum concurrent ask tabs for the GPT Pro MCP runtime. An empty environment variable overrides the file with `2`; otherwise the effective value must be an integer from 1 to 10 or startup fails. Editable at runtime through the dashboard and `PUT /admin/settings/gptpro` |
 | `CODEX_HOME` | `~/.codex` | Directory containing Codex `auth.json` |
 | `GROK_HOME` | `~/.grok` | Directory containing the Grok CLI's `auth.json` |
 | `KIMI_CODE_HOME` | `~/.kimi-code` | Directory containing the Kimi Code CLI's credential store |
 | `CLAUDEX_LOG_LEVEL` | `info` | Process log verbosity: `debug`, `info`, `warning`, or `error`; editable at runtime from the dashboard |
 | `CLAUDEX_LOCAL_TOKEN` | unset | Bearer token required, when set, by the model request routes, the admin API behind the dashboard, and the GPT Pro `/mcp` endpoint; mandatory for non-loopback binds. `/health` and `/api/hello` stay unauthenticated; when a token is set, `/health` omits account ids, emails, and account names and replaces free-form error details with generic diagnostics unless a valid bearer token is supplied. Provider names and readiness stay unchanged. See [the passthrough interaction](model-mapping.md#mixing-claude-and-codex-models) |
 | `CLAUDEX_COMPACTION_MODEL` | unset | `compaction.model` setting: opt-in `<provider>:<model-id>` reroute target (Claude, Codex, Kimi, Grok, or a registered custom provider) for oversized Claude Code compaction requests; unset (default) disables the reroute entirely. See [Compaction reroute](compaction.md#compaction-reroute) |
-| `CLAUDEX_CLAUDE_ACCOUNT_ID` | unset | `claude_account.id` setting: id of the registered Claude account that serves Anthropic passthrough traffic; unset (default) forwards client credentials untouched. See [Serving with a registered account](claude-accounts.md#serving-with-a-registered-account-account-use) |
-| `CLAUDEX_CLAUDE_ACCOUNT_ROUTING` | unset | `claude_account.routing` setting as a JSON-encoded policy document, e.g. `{"mode": "fallback"}` or `{"mode": "balanced", "include_local_login": false}`; `include_local_login` defaults to `true` and controls local Claude Code login participation in balanced mode only. It is read at startup and can only be set through `settings.json` or this environment variable; mode changes through the dashboard or admin API preserve it, including across disable/re-enable. Unset or empty keeps multi-account routing disabled. See [Ordered fallback across registered accounts](claude-accounts.md#ordered-fallback-across-registered-accounts) and [Balanced routing across the pool](claude-accounts.md#balanced-routing-across-the-pool) |
+| `CLAUDEX_CLAUDE_ACCOUNT_ID` | unset | `claude_account.id` setting: registered Claude account ID to pin for Anthropic passthrough. With no pin, `disabled` and `fallback` forward client credentials. `balanced` uses the pool regardless of the pin. See [Serving with a registered account](claude-accounts.md#serving-with-a-registered-account-account-use) |
+| `CLAUDEX_CLAUDE_ACCOUNT_ROUTING` | unset | `claude_account.routing` setting as a JSON-encoded policy document. An absent or empty policy disables multi-account routing. [Ordered fallback](claude-accounts.md#ordered-fallback-across-registered-accounts) (`{"mode": "fallback"}`) requires a pin. [Balanced routing](claude-accounts.md#balanced-routing-across-the-pool) includes the local Claude Code login by default; use `{"mode": "balanced", "include_local_login": false}` to opt out. `include_local_login` defaults to `true`, applies only to balanced mode, and is read at startup from `settings.json` or this environment variable. Dashboard and admin API mode changes preserve it across disable/re-enable. |
 
 ## settings.json
 
@@ -65,8 +65,12 @@ or `claude_account_routing` is rejected as an unknown key:
 }
 ```
 
-The file is optional and validated at startup: unknown keys and wrongly typed
-values abort the boot so a typo cannot be silently ignored.
+The file is optional. At startup the gateway first checks its structure:
+invalid JSON, a non-object root or settings group, unknown settings keys,
+and a setting supplied in both dotted and nested form all stop startup.
+The gateway then applies environment overrides and validates the resulting
+values. An override can mask an invalid file value, but not a malformed
+group or an unknown settings key.
 
 The dashboard, the admin API, and the `compact` and `account use` commands
 persist their changes to this file. The admin API refuses a change with `409`

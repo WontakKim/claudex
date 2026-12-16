@@ -19,10 +19,8 @@ from claudex.balanced.state_store import ClaudePoolRuntimeStateStore
 # This coordinator is the only caller that performs per-account usage fetches
 # while balanced routing is active.
 
-# Budget: at most one actual upstream call per this many seconds, burst one
-# (no credit banking -- a call arriving before the interval elapses is
-# refused outright, not deferred or accumulated). Kept coarse because the
-# Anthropic OAuth usage API rate-limits aggressively.
+# The pool shares one scheduled account probe per interval. A probe can
+# retry the usage request once after a 401. Unused intervals do not accrue.
 _USAGE_POLL_INTERVAL_SECONDS = 5 * 60.0
 
 # Manual refresh: at most one NEW enqueue globally per this many seconds. A
@@ -37,9 +35,8 @@ PollTickOutcome = Literal["fetched", "budget_wait", "cooldown", "idle"]
 class PollTickResult:
     """`ClaudeUsagePollCoordinator.run_due_poll`'s outcome for one tick.
 
-    `"fetched"` is the only outcome that performed a real upstream call
-    (`account_id`/`manual`/`ok` describe it); every other outcome touched no
-    network at all.
+    Only `"fetched"` consumes the probe budget, even if authentication
+    failed before the usage request or the probe retried after a 401.
     """
 
     outcome: PollTickOutcome
@@ -92,39 +89,24 @@ class UsagePollDiagnostics:
 
 
 class ClaudeUsagePollCoordinator:
-    """Coordinate balanced-mode usage polling under a global fetch budget.
+    """Coordinate balanced-mode usage polling under a pool-wide probe budget.
 
-    This is the only caller of `ClaudeAccountUsageCache` that performs real
-    upstream fetches while balanced routing is active.
+    The background driver runs ticks sequentially. Each tick can probe at
+    most one account. Ticks within `poll_interval_seconds` of the last probe's
+    completion return `"budget_wait"`. A 401 can trigger one retry within
+    the same probe.
 
-    `run_due_poll` performs AT MOST ONE actual upstream call per invocation
-    (sequential scheduling) and never more than one per
-    `poll_interval_seconds` (the budget, burst one -- `_last_call_monotonic`
-    is the sole gate, checked before touching the cache at all). Within a
-    tick, ready accounts are tried in `_due_order`: every account with no
-    successful observation at all yet ("missing", including one whose last
-    attempt failed) is tried before any account that already has data,
-    which is itself tried oldest-first, ties broken by account id for a
-    deterministic, stable order across ticks. A candidate's own due-ness
-    beyond that ordering is delegated entirely to
-    `ClaudeAccountUsageCache.poll` -- an account still within its own
-    TTL/failure-backoff window reports `"cache_hit"` (no call, try the next
-    candidate in the SAME tick) rather than blocking the budget, which is
-    exactly how a persistently failing account yields its slot to the rest
-    of the pool instead of starving it (its 60s failure backoff alone caps
-    how often it can even be attempted).
+    Accounts without window data go first, then the oldest readings, with
+    ties broken by account id. Cache hits during the TTL or failure backoff
+    let the next candidate try in the same tick. This does not guarantee a
+    turn for every account: the default 60-second failure backoff expires
+    before the next five-minute poll, so a failing account can keep going first.
 
-    Manual refresh (`request_manual_refresh`) never fetches inline -- it
-    only enqueues, coalesced per account and globally rate-limited
-    (`manual_rate_limit_seconds`) -- and a pending manual account is only
-    ever tried by `run_due_poll` once at least one automatic (non-manual)
-    account has been serviced by THIS coordinator at least once, and only
-    once every currently-due automatic candidate has yielded no fetch this
-    tick (automatic work always wins a tick outright). A manual attempt
-    forces the cache to actually re-fetch (`force=True`) even though the
-    account may still be within its own TTL -- the entire point of an
-    on-demand refresh -- but, like every other attempt, never bypasses the
-    shared Retry-After cooldown.
+    A manual refresh never fetches inline. An automatic probe clears any
+    pending request for that account. Otherwise a manual probe can run only
+    after this coordinator has completed an automatic probe and no automatic
+    candidate needs the current tick. It bypasses the per-account TTL and
+    failure backoff, not the shared Retry-After cooldown.
     """
 
     def __init__(
@@ -164,19 +146,15 @@ class ClaudeUsagePollCoordinator:
 
     @property
     def poll_interval_seconds(self) -> float:
-        """Return the fetch interval used by the runtime's background driver.
-
-        The coordinator permits at most one actual upstream call per interval.
-        """
+        """Return the minimum interval between scheduled usage probes."""
         return self._poll_interval_seconds
 
     # -- manual refresh: enqueue-only, coalesced, globally rate-limited -----
 
     def request_manual_refresh(self, account_id: str, *, now: float | None = None) -> bool:
-        """Enqueue a manual refresh for `account_id`; returns whether it is
-        queued afterward (freshly enqueued or already coalesced) -- `False`
-        only when it is neither already pending NOR within the global rate
-        limit's cooldown.
+        """Return `True` if the refresh was queued or already pending.
+
+        Return `False` only when the global rate limit blocks a new request.
         """
         now = self._clock() if now is None else now
         if account_id in self._pending_manual:
@@ -241,7 +219,7 @@ class ClaudeUsagePollCoordinator:
         aged.sort(key=lambda item: (-item[0], item[1]))
         return missing + [account_id for _age, account_id in aged]
 
-    # -- one tick: at most one actual upstream call --------------------------
+    # -- one tick: at most one account probe --------------------------------
 
     async def run_due_poll(
         self,
@@ -250,7 +228,7 @@ class ClaudeUsagePollCoordinator:
         accounts: Mapping[str, UsagePollAccount] | None = None,
         now: float | None = None,
     ) -> PollTickResult:
-        """Perform at most one actual upstream call for this tick.
+        """Probe at most one ready account this tick.
 
         `ready_account_ids` is re-supplied every call (the caller's own
         registry snapshot) -- the coordinator keeps no membership state of
@@ -302,7 +280,7 @@ class ClaudeUsagePollCoordinator:
             self._last_tick_outcome = "cooldown"
             return PollTickResult(outcome="cooldown", account_id=account_id, manual=manual)
 
-        # "fetched": this tick's one actual upstream call.
+        # A failed probe consumes the same budget as a successful one.
         ok = poll_result.result.get("status") == "ok"
         self._last_call_monotonic = self._clock()
         self.fetched_count += 1
