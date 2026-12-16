@@ -462,8 +462,8 @@ class GatewayMessagesHealer:
         headers = {"anthropic-version": "2023-06-01"}
         if config.local_token:
             headers["authorization"] = f"Bearer {config.local_token}"
-        # The gateway's own /v1/messages uses model_map: a sonnet mapping applies;
-        # otherwise this model passes through to Anthropic.
+        # /v1/messages checks model_map for an exact match, then the longest
+        # matching substring. Unmapped models use Anthropic passthrough.
         payload = {"model": HEALER_MODEL, "max_tokens": 200, "system": system,
                    "messages": [{"role": "user", "content": prompt}]}
         try:

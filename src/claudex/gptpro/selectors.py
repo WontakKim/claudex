@@ -296,8 +296,8 @@ async (args) => {
 }
 """
 
-# Fetches one response body as base64 with at most args.maxBytes bytes read,
-# whether or not the server declares a Content-Length. Redirects are refused
+# args.maxBytes limits the body accepted for base64 encoding, not the bytes
+# read: a chunk can cross the limit before the probe aborts. Redirects are refused
 # so credentials and signed URLs never follow a response to another location.
 FILE_DOWNLOAD_PROBE_JS = r"""
 async (args) => {

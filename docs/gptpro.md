@@ -35,13 +35,13 @@ not contact ChatGPT, so a valid `status` does not prove that ChatGPT still
 accepts the session. `claudex-gateway gptpro ask "<question>"` runs one
 foreground ask in a new conversation, without attachments or MCP job handles.
 
-Each ask checks the sign-in in the browser profile itself. It fails with
-`session_expired` when the profile holds no ChatGPT authentication cookie, when
-ChatGPT shows its login page, or when ChatGPT rejects the session. An ask that
-opens ChatGPT without the authentication cookie fails before the prompt is
-entered. Run `login` again after `session_expired`, even while `status` reports
-the saved session as valid: the session file is written at sign-in and does not
-follow later changes to the profile's cookies.
+Each ask checks the browser profile's cookies. If the gateway reads them and
+finds no ChatGPT authentication cookie, the ask fails with `session_expired`
+before prompt entry. If Playwright cannot read the cookies, the gateway logs a
+warning and continues. A login page or a rejected session still triggers
+`session_expired`. Run `login` again after `session_expired`, even if `status`
+reports a valid saved session: the session file is written at sign-in and does
+not follow later changes to the profile's cookies.
 
 The dashboard MCP tab leads with gateway-wide Claude Code connection setup,
 including the MCP endpoint and a copyable command. Its GPT Pro backend card
@@ -86,14 +86,14 @@ without creating jobs, while releasing the warm runtime and until sign-in cleanu
 finishes, including cancellation. Completed job status and results remain
 available.
 
-Cloudflare clearance cookies are bound to the browser that obtained them, so
-clearance from the visible login browser does not carry over to the headless
-runtime. Each time the ask runtime launches the profile, it clears the
-profile's Cloudflare cookies and presents a user agent without the headless
-marker, so the headless browser can obtain its own clearance. While waiting for
-the ChatGPT composer, an ask tolerates Cloudflare challenge markup for up to 10
-seconds, within its deadline, before failing with `challenge`. A challenge or
-block reported by a ChatGPT backend response fails the ask immediately.
+The headless runtime does not rely on Cloudflare clearance from the visible
+login browser. Each time it launches the profile, it clears known Cloudflare
+cookies so the browser can obtain its own clearance. It also tries to remove
+the `Headless` marker from the user agent, but a failed user-agent probe or
+header update does not stop the ask. While waiting for the ChatGPT composer,
+an ask tolerates Cloudflare challenge markup for up to 10 seconds, within its
+deadline, before failing with `challenge`. A challenge or block reported by a
+ChatGPT backend response fails the ask immediately.
 
 ## Release build hosts
 
@@ -201,12 +201,12 @@ contract is not bypassed with a fallback target.
 
 Preflight also checks the browser-side File/DataTransfer counts, original File
 identities, filenames, MIME types, and byte sizes. It rechecks the pinned form,
-composer, receiver, and handler identities before each event in the one-time
-synthetic drop sequence. This establishes eligibility to attempt a drop, not
-application acceptance: handler presence, event cancellation, and a returned
-dispatch are not upload receipts. The gateway does not retry the drop or rename
-the input files. Upload success still requires the receipt, processing, and
-current-card checks below; any attachment failure blocks Send.
+composer, receiver, and handler identities before each event in the synthetic
+drop sequence. The gateway dispatches at most one drop per browser attempt and
+does not rename the input files. Handler presence, event cancellation, and a
+returned dispatch are not upload receipts. Upload success still requires the
+receipt, processing, and current-card checks below; any attachment failure
+blocks Send.
 
 ChatGPT may rename an attachment. The gateway accepts a validated
 `extra.library_file_name` from `file.indexing.completed`, or from
@@ -253,21 +253,25 @@ temporary text attachment, so callers should send the complete question rather
 than truncate it. The generated spill file consumes one attachment slot and
 counts toward the total byte limit.
 
-When the ChatGPT composer does not retain an inline question, nothing has been
-sent. Within the remaining execution budget, the gateway resubmits the same ask
-once with the question moved into a temporary text attachment before reporting a
-failure. The status message reports the resubmission while it runs.
+If preparing an inline question fails with `submit_failed` at the `composer`
+stage, the gateway can make one fallback attempt with the question in a
+temporary text attachment. This requires `submission: not_attempted` and time
+left in the browser-stage budget. The gateway has not clicked Send, but it may
+already have uploaded the original attachments. The fallback opens a fresh page
+and can upload files from the same paths again. The status message reports the
+fallback.
 
 ### Generated files
 
-When ChatGPT's final answer links files it generated as
-`sandbox:/mnt/data/...` Markdown links, the gateway downloads them after the
-answer is final and saves them on the gateway host. Links in commentary,
-tool calls, or an unfinished turn are never downloaded, and neither are
-Markdown examples inside code blocks or code spans. This applies to
-direct, detached, and recovered answers, and to `claudex-gateway gptpro ask`.
+The gateway looks for inline Markdown links such as
+`[Report](sandbox:/mnt/data/report.pdf)` in the final answer and tries to save
+the linked files on the gateway host. It does not resolve reference-style links.
+It skips inline code spans and fenced code blocks, but indentation alone does
+not prevent a link from triggering a download. Links in commentary, tool calls,
+or an unfinished turn are never downloaded. This applies to direct, detached,
+and recovered answers, and to `claudex-gateway gptpro ask`.
 
-`files` has one entry per distinct linked sandbox path, in link order:
+`files` has one entry per distinct detected sandbox path, in link order:
 
 | Field | Meaning |
 | --- | --- |
@@ -358,11 +362,13 @@ shows Pro. It does not infer Pro from the picker's
 label alone, the GPT model name, an account badge, or the highest available
 effort, and it does not open an upgrade flow.
 
-The supported display is English. The gateway recognizes the picker by its
-accessible name `Select ChatGPT model` or by a **Thinking effort** caption.
-A Power slider must advertise `ArrowRight`; `ArrowLeft` is optional. The gateway checks
-statuses such as `Pro, 4 of 5`, `Pro (4 of 5)` or `Pro, 4/5` against the slider's
-position and range. The notice in `Pro, 6 of 6. Consumes usage faster` does not
+The supported display is English. The picker button must have the literal
+`aria-label="Select ChatGPT model"` or show **Thinking effort** as its first
+nonempty line of visible text. For a slider, the enclosing **Power** menu item
+(`role="menuitem"`) must list `ArrowRight` in `aria-keyshortcuts`; `ArrowLeft`
+is optional. The gateway checks status text such as `Pro, 4 of 5`,
+`Pro (4 of 5)` or `Pro, 4/5` against the slider's position and range.
+The notice in `Pro, 6 of 6. Consumes usage faster` does not
 change those checks. Without a status link, the gateway can use the menu's sole
 status if it is visible and names a recognized effort. It rejects a status
 inside another menu item, button or link, or one that another element in the
@@ -444,11 +450,21 @@ read-only lookup still has to verify all contributing answer messages.
 
 ### Evidence and failed-turn recovery
 
-Status and result snapshots include independent observations in `evidence`:
-`submission` is `not_attempted`, `uncertain` (click attempted without
-confirmation), or `confirmed` (a nonce-matched server user echo or recovered
-server answer); neither an upload response, click, nor outgoing request alone
-confirms server acceptance. `upload_receipts` counts completed successful (2xx)
+Status and result snapshots include independent observations in `evidence`.
+Read `submission` as follows:
+
+- `not_attempted`: The gateway did not attempt to click Send.
+- `uncertain`: The prompt may have reached ChatGPT, but the gateway lacks
+  confirmation.
+- `confirmed`: The gateway found exactly one top-level user message in the
+  page's DOM with the nonce and an ID not seen before Send, or it recovered
+  an answer matching the nonce from the server.
+
+A DOM echo is not a server acknowledgment. An upload response, a click, or an
+outgoing request alone cannot establish `confirmed`. If the outcome is unclear,
+use read-only recovery rather than resubmitting the prompt blindly.
+
+`upload_receipts` counts completed successful (2xx)
 file-create responses. During upload, `ready_attachments` uses the
 processing-qualified readiness count described above, not the diagnostic-only
 observed composer-ready count. A visible ready chip can therefore leave `ready_attachments` at zero while
@@ -565,8 +581,9 @@ the current picker before saving the locator. While a rediscovered locator await
 its first successful use, other asks reuse it when it matches their page;
 otherwise they end with `locator_unresolved` without another rediscovery. A
 rediscovery that cannot finish within the control's wait budget ends the ask
-with `locator_unresolved` and does not count as a failed rediscovery. `locator_unresolved` means nothing
-was sent: retrying cannot duplicate that prompt, but may fail again.
+with `locator_unresolved` and does not count as a failed rediscovery.
+`locator_unresolved` means the gateway did not click Send for the prompt.
+It may already have uploaded attachments, and retrying can upload them again.
 
 After a failed rediscovery, a 60-second backoff prevents another rediscovery.
 Three consecutive failures suspend rediscovery for one hour. Asks do not wait
@@ -613,14 +630,17 @@ idle poller also resets it. While a longer backoff is active, the same delay is
 added before each newly admitted ask submits so new submissions do not worsen
 provider contention.
 
-Queue and execution limits are separate. Waiting for the current owner of the
-same conversation is bounded by the fixed 900-second queue TTL and does not
-consume the ask's execution window. Browser-capacity queueing is also excluded.
-After browser admission, one monotonic 90-minute maximum covers submission
-jitter, page setup, the initial browser interaction, detached polling,
-automatic recovery, and generated-file saving. Polling and recovery do not
-restart this deadline. A ready result returns immediately; the maximum is not
-a mandatory wait.
+Waiting for the current owner of the same conversation has a fixed 900-second
+queue TTL. Neither that wait nor waiting for a browser tab consumes the
+90-minute execution window. Each browser admission starts a fresh window,
+including admission for an attachment fallback. It covers submission jitter,
+page setup, browser interaction, detached polling, automatic recovery, and
+generated-file saving. Polling and automatic recovery do not restart the
+window. A ready result returns immediately.
+
+The fallback does not get a fresh browser-stage budget. The gateway subtracts
+the time since the job entered `running`, including the initial wait for a tab,
+from the original budget. If no time remains, it skips the fallback.
 
 The watchdog controls a separate initial browser-stage budget, not the total
 90-minute window. Before five successful duration samples exist, that initial
@@ -635,7 +655,9 @@ not.
 Ask-tab concurrency is the `gptpro.max_concurrent_asks` setting (integer 1–10,
 default 2), read from `settings.json` or `GPTPRO_MAX_CONCURRENT_ASKS`. See
 [Configuration](configuration.md) for source precedence and startup validation.
-The admin API (`PUT /admin/settings/gptpro`) applies changes to the running daemon
+If `GPTPRO_MAX_CONCURRENT_ASKS` is set in the daemon's environment,
+`PUT /admin/settings/gptpro` rejects valid updates with HTTP 409. Unset the
+variable and restart the daemon to allow live updates. Otherwise, changes apply
 without a restart: raising the limit admits waiting asks immediately, while
 lowering it lets in-flight asks finish.
 

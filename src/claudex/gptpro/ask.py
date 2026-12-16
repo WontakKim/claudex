@@ -1284,9 +1284,9 @@ class _AskExecution:
     async def _recover_power_step(self, check: LocatorCheck) -> dict[str, Any]:
         """Re-establish Power feedback after a key press was not verified.
 
-        Only a Power locator that no longer matches a single contract-satisfying
-        control may be rediscovered, at most once per ask; a locator that still
-        matches is never replaced.
+        Power can be rediscovered at most once per browser attempt, and only
+        when its locator fails and exactly one candidate remains. A stalled
+        control does not justify replacing a valid locator.
         """
         reason = "ChatGPT Power did not advance as verified"
         if check.verdict == "fault" and check.candidates == 1 and "power" not in self.rediscovered_targets:
@@ -2354,8 +2354,8 @@ async def execute_ask_outcome(
 ) -> AskOutcome:
     """Submit one prompt and return its answer with tracking metadata.
 
-    The caller owns ``page`` and remains responsible for closing it. Network
-    listeners installed by this function are always removed before it returns.
+    The caller owns ``page`` and must close it. This function makes a
+    best-effort attempt to remove its network listeners before returning.
     """
     execution = _AskExecution(
         page,
