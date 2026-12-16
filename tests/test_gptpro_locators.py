@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -1063,6 +1064,38 @@ def test_unconfirmed_label_judgment_is_not_accepted(tmp_path: Path, reply: str) 
             asyncio.run(_judge_label(book))
     assert healer.calls == 2
     assert not book.accepts_label("ko", "Pro", "6 Pro")
+
+
+_PRIVATE_MARKER = "zq7-private-prose-marker"
+
+
+@pytest.mark.parametrize("reply, verdict", [
+    ('{"shows_level":"yes"}', "yes"), ('{"shows_level":"no"}', "no"),
+    ('{"shows_level":"uncertain"}', "uncertain"), ('{"status":"selected"}', "missing"),
+    ('{"shows_level":7}', "invalid"), ('{"shows_level":"maybe"}', "invalid"),
+    ('yes', "invalid_json"), ('not json at all', "invalid_json"),
+    ('{"shows_level":"yes"} trailing prose ' + _PRIVATE_MARKER, "invalid_json"),
+    ('{"shows_level":"no","rationale":"' + _PRIVATE_MARKER + '"}', "no"),
+])
+def test_label_judgment_logs_the_label_and_the_verdict_without_the_reply(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, reply: str, verdict: str,
+) -> None:
+    healer = _Healer(reply)
+    book = locators.LocatorBook(tmp_path / "locators.json", healer=healer)
+    with caplog.at_level(logging.INFO, logger="claudex.gptpro.locators"):
+        if verdict == "yes":
+            asyncio.run(_judge_label(book, "Thinking effort\n6 Pro"))
+        else:
+            with pytest.raises(locators.HealFailed):
+                asyncio.run(_judge_label(book, "Thinking effort\n6 Pro"))
+    diagnostics = [record.getMessage() for record in caplog.records
+                   if record.msg.startswith("Picker label judgment")]
+    assert len(diagnostics) == 1
+    assert json.dumps("Thinking effort\n6 Pro") in diagnostics[0]
+    assert "verdict=" + verdict in diagnostics[0]
+    assert _PRIVATE_MARKER not in caplog.text
+    if verdict != "yes":
+        assert reply not in caplog.text
 
 
 @pytest.mark.parametrize("label", ["6 Medium", "", "Pro" + "x" * 78])

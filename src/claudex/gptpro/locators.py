@@ -427,7 +427,25 @@ class LocatorBook:
                     _LABEL_QUESTION + "\n" + json.dumps({"level": level, "label_lines": label.split("\n")}),
                     timeout_seconds=min(remaining(), 30),
                 )
-                if _parse_reply(reply).get("shows_level") != "yes":
+                try:
+                    parsed = _parse_reply(reply)
+                except HealFailed:
+                    logger.warning(
+                        "Picker label judgment %s label=%s verdict=%s",
+                        level, json.dumps(label, ensure_ascii=True), "invalid_json",
+                    )
+                    raise
+                verdict = parsed.get("shows_level")
+                # The label is bounded page text and the verdict is one of the
+                # healer's three answers or a classification of anything else;
+                # the healer reply itself may carry model prose and is not logged.
+                if verdict not in ("yes", "no", "uncertain"):
+                    verdict = "missing" if "shows_level" not in parsed else "invalid"
+                logger.info(
+                    "Picker label judgment %s label=%s verdict=%s",
+                    level, json.dumps(label, ensure_ascii=True), verdict,
+                )
+                if verdict != "yes":
                     raise HealFailed("the healer did not confirm that the closed picker label shows the level")
                 self.accepted_labels.add(key)
 
