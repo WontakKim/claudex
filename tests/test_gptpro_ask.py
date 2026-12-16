@@ -402,7 +402,7 @@ class _FakePage:
             if self.readback_reformatted:
                 return self.composer_value.replace("\n\n", "\n")
             return self.composer_value
-        if expression == selectors.DISMISS_MODAL_PROBE_JS:
+        if expression == selectors.SEND_DIALOG_PROBE_JS:
             return "none"
         if expression == selectors.VISIBLE_MODAL_PROBE_JS:
             return False
@@ -1169,6 +1169,27 @@ def test_missing_echo_with_retained_composer_does_not_click_again(
     assert page.click_count == 1
     assert raised.value.evidence.submission == "uncertain"
     assert clock.value >= ask.ECHO_PROBE_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize("expiry", ["redirect", "cookie"])
+def test_session_expiring_after_send_without_an_echo_requires_login(monkeypatch, expiry):
+    clock = _install_clock(monkeypatch)
+
+    class SignedOutPage(_FakePage):
+        async def click(self, *args, **kwargs):
+            await super().click(*args, **kwargs)
+            if expiry == "redirect":
+                self.url = "https://chatgpt.com/auth/login"
+            else:
+                self.context.stored = []
+
+    page = SignedOutPage(swallow_first_click=True)
+    with pytest.raises(ask.GptProSessionExpiredError) as raised:
+        _run(page)
+    assert page.click_count == 1
+    assert raised.value.evidence.submission == "uncertain"
+    assert raised.value.evidence.failure_stage == "echo"
+    assert clock.value < ask.ECHO_PROBE_TIMEOUT_SECONDS
 
 
 def test_send_button_never_ready_does_not_attempt_click(
@@ -3263,7 +3284,7 @@ def test_action_recheck_settlement(isolated_locator_book, verdict, target):
             else:
                 async def ready():
                     pass
-                execution._dismiss_modal = ready
+                execution._check_send_dialog = ready
                 execution._wait_for_send_ready = ready
                 await execution._click_send()
     async def evaluate_candidate(expression, argument):
@@ -3403,7 +3424,7 @@ def test_concurrent_click_send_calls_reserve_one_client_attempt() -> None:
 
     execution.composer_form_handle = page.form_handle
     execution.composer_selector = selectors.COMPOSER_SELECTOR
-    execution._dismiss_modal = no_op
+    execution._check_send_dialog = no_op
     execution._ensure_composer_form_current = no_op
     execution._wait_for_send_ready = no_op
     execution._process_network_actions = no_op
@@ -3606,7 +3627,7 @@ def test_action_fault_recheck_crosses_phase_end(monkeypatch, isolated_locator_bo
             if target == "composer":
                 await execution._fill_and_verify()
             else:
-                execution._dismiss_modal = ready
+                execution._check_send_dialog = ready
                 execution._wait_for_send_ready = ready
                 await execution._click_send()
         assert raised.value.failure == "locator_unresolved"

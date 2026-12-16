@@ -259,14 +259,55 @@ document.addEventListener('keydown', event => {
   }
 });
 document.addEventListener('input', () => actions.push(['input', levels[level]]));
-document.addEventListener('submit', event => {
+if (config.beforeSend) document.addEventListener('input', () => {
+  document.body.insertAdjacentHTML('beforeend', config.beforeSend);
+  document.addEventListener('keydown', event => actions.push(['key', event.key]));
+  document.addEventListener('click', event => actions.push(['click', event.target.innerText]));
+}, {once: true});
+document.addEventListener('submit', async event => {
   event.preventDefault();
   actions.push(['send', levels[level]]);
-  const echo = document.createElement('div');
-  echo.dataset.chatgptSearchUnitKey = 'synthetic:user';
-  echo.dataset.chatgptSearchMessageIds = 'synthetic-echo';
-  echo.textContent = event.target.querySelector('[contenteditable]').innerText;
-  document.querySelector('main').prepend(echo);
+  const editor = event.target.querySelector('[contenteditable]');
+  const prompt = editor.innerText;
+  const showEcho = () => {
+    const echo = document.createElement('div');
+    echo.dataset.chatgptSearchUnitKey = 'synthetic:user';
+    echo.dataset.chatgptSearchMessageIds = 'synthetic-echo';
+    echo.textContent = config.wrongEcho ? 'Unrelated question' : prompt;
+    document.querySelector('main').prepend(echo);
+  };
+  if (!config.afterSend) return showEcho();
+  const response = await fetch('/backend-api/f/conversation/prepare', {method: 'POST'});
+  actions.push(['prepare', response.status, (await response.json()).status]);
+  const stream = () => fetch('/backend-api/f/conversation', {
+    method: 'POST', body: JSON.stringify({conversation_id: config.streamId, messages: [prompt]}),
+  });
+  if (config.rateLimited === 'report') await fetch('/backend-api/lat/report', {method: 'POST'});
+  if (config.rateLimited === 'stream') await stream();
+  if (config.alreadySending) {
+    if (config.streamId) await stream();
+    setTimeout(showEcho, 450);
+  }
+  if (config.changed === 'draft') editor.innerText = 'Another draft';
+  if (config.changed === 'thread') history.replaceState({}, '', '/c/123e4567-e89b-12d3-a456-426614174001');
+  if (config.changed === 'form') replaceForm();
+  document.addEventListener('keydown', event => actions.push(['key', event.key]));
+  document.addEventListener('click', async event => {
+    actions.push(['click', event.target.innerText]);
+    if (event.target.id !== 'acknowledge' || config.persistent) return;
+    event.target.closest('[role=dialog]').remove();
+    if (config.rateLimited === 'after') return fetch('/backend-api/lat/report', {method: 'POST'});
+    if (config.noEcho) return;
+    if (config.streamId) await stream();
+    setTimeout(() => {
+      actions.push(['resume', editor.innerText === prompt, levels[level]]);
+      showEcho();
+    }, 100);
+  });
+  setTimeout(() => {
+    document.body.insertAdjacentHTML('beforeend', config.afterSend);
+    actions.push(['shown', document.body.lastElementChild.innerText]);
+  }, config.delay ?? 0);
 });
 </script>
 """
@@ -275,7 +316,7 @@ document.addEventListener('submit', event => {
 async def _run_ask(
     tmp_path: Path, config: dict, *, conversation_id=None, expect_failure=False,
     healer=None, attachment=False, book=None, signed_in=True, errors=None, timeout_seconds=35,
-    during_advice=None,
+    during_advice=None, expected_submission='not_attempted',
 ):
     async with async_playwright() as playwright:
         executable = Path(playwright.chromium.executable_path)
@@ -300,6 +341,17 @@ async def _run_ask(
             await page.route('**/*', lambda route: route.fulfill(
                 content_type='text/html; charset=utf-8', body=_PAGE.replace('CONFIG', json.dumps(config)),
             ))
+            await page.route('**/backend-api/f/conversation/prepare', lambda route: route.fulfill(
+                status=200, json={'status': 'ok'},
+            ))
+            streams = []
+
+            async def on_stream(route):
+                streams.append(route.request.post_data_json)
+                await route.fulfill(status=429 if config.get('rateLimited') else 200, json={})
+
+            await page.route('**/backend-api/f/conversation', on_stream)
+            await page.route('**/backend-api/lat/report', lambda route: route.fulfill(status=429, json={}))
             book = book or locators.LocatorBook(tmp_path / 'locators.json', healer=healer)
             initial_pending = book.pending.copy()
             execution = ask._AskExecution(
@@ -361,7 +413,8 @@ async def _run_ask(
                         else 'submit_failed' if config.get('boundary') else 'locator_unresolved'
                     )
                     assert error.value.failure == expected
-                    assert execution.evidence.submission == 'not_attempted'
+                    assert execution.evidence.submission == expected_submission
+                    execution._monitor_completion.assert_not_awaited()
                     assert book.pending == initial_pending
                     if errors is not None:
                         errors.append(str(error.value))
@@ -369,9 +422,187 @@ async def _run_ask(
                     outcome = await execution.run()
                     assert outcome.text == 'synthetic response'
                     assert execution.evidence.submission == 'confirmed'
+                    if config.get('streamId'):
+                        assert outcome.conversation_id == config['streamId']
+                        assert len(streams) == 1 and outcome.marker in streams[0]['messages'][0]
             return await page.evaluate('actions')
         finally:
             await browser.close()
+
+
+_PRO_ADVISORY = '''<div role="dialog">
+  <div>Pro consumes usage faster</div>
+  <div>Pro consumes usage faster</div>
+  <p>Pro thinks more to help with challenging tasks, so you may reach your usage limit sooner.</p>
+  <div><button type="button">Adjust effort</button></div>
+  <div><button type="button" id="acknowledge">Got it</button></div>
+  <button type="button">Close dialog</button>
+</div>'''
+
+
+@pytest.mark.parametrize(('delay', 'stream_id'), [(0, None), (350, None), (0, _CONVERSATION_ID)])
+def test_send_advisory_resumes_original_pro_turn(tmp_path, monkeypatch, delay, stream_id):
+    monkeypatch.setattr(ask, 'ECHO_PROBE_TIMEOUT_SECONDS', 0.2)
+    monkeypatch.setattr(ask, 'ECHO_RENDER_TIMEOUT_SECONDS', 2)
+    config = {'level': 4, 'modelBadge': '6.3 Astra', 'markedModel': True,
+              'afterSend': _PRO_ADVISORY, 'delay': delay, 'streamId': stream_id}
+    actions = asyncio.run(_run_ask(tmp_path, config))
+    assert actions[actions.index(['send', 'Pro']):] == [
+        ['send', 'Pro'], ['prepare', 200, 'ok'],
+        ['shown', 'Pro consumes usage faster\nPro consumes usage faster\n\n'
+         'Pro thinks more to help with challenging tasks, so you may reach your usage limit sooner.'
+         '\n\nAdjust effort\nGot it\nClose dialog'],
+        ['click', 'Got it'], ['resume', True, 'Pro'],
+    ]
+
+
+@pytest.mark.parametrize('dialog', [
+    pytest.param(_PRO_ADVISORY.replace('so you may', 'accept private terms and you may'), id='terms'),
+    pytest.param(_PRO_ADVISORY + '<div role="alertdialog">Confirm purchase</div>', id='multiple'),
+    pytest.param(_PRO_ADVISORY.replace('id="acknowledge"', 'aria-label="Upgrade"'), id='renamed'),
+    pytest.param(_PRO_ADVISORY.replace('id="acknowledge"', 'disabled'), id='disabled'),
+    pytest.param(_PRO_ADVISORY.replace('id="acknowledge"', 'style="opacity:0"'), id='invisible'),
+    pytest.param(_PRO_ADVISORY.replace('id="acknowledge"', 'form="checkout"'), id='submit'),
+    pytest.param(_PRO_ADVISORY.replace('Got it', 'Got it<button hidden>Got it</button>'), id='duplicate'),
+    pytest.param(_PRO_ADVISORY.replace('<p>', '<p data-message-author-role="user">'), id='message'),
+    pytest.param(_PRO_ADVISORY.replace('Got it', '<span style="opacity:0">Got it</span>'), id='hidden-text'),
+    pytest.param(_PRO_ADVISORY.replace('id="acknowledge"', 'role="link"'), id='link'),
+    pytest.param('<div role="dialog"><h2>Limit reached</h2><p>Attachments</p></div>', id='other-limit'),
+    pytest.param('<div role="dialog"><h2 style="position:absolute;clip-path:inset(50%)" '
+                 'class="sr-only">Usage limit reached</h2>Confirm</div>', id='sr-only'),
+])
+def test_unsafe_send_dialog_stops_without_action(tmp_path, caplog, dialog):
+    errors = []
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'level': 4, 'afterSend': dialog}, expect_failure='echo_timeout',
+        expected_submission='uncertain', timeout_seconds=5, errors=errors,
+    ))
+    assert [action[0] for action in actions[actions.index(['send', 'Pro']):]] == ['send', 'prepare', 'shown']
+    assert 'dialog' in errors[0] and 'resend' in errors[0]
+    assert 'private terms' not in errors[0] + caplog.text
+
+
+def test_persistent_send_advisory_is_acknowledged_only_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(ask, 'ECHO_PROBE_TIMEOUT_SECONDS', 0.2)
+    config = {'afterSend': _PRO_ADVISORY, 'persistent': True}
+    errors = []
+    actions = asyncio.run(_run_ask(
+        tmp_path, config, expect_failure='echo_timeout', expected_submission='uncertain',
+        timeout_seconds=5, errors=errors,
+    ))
+    assert 'dialog' in errors[0] and 'resend' in errors[0]
+    assert actions.count(['send', 'Pro']) == 1
+    assert actions[actions.index(['prepare', 200, 'ok']) + 2:] == [['click', 'Got it']]
+
+
+@pytest.mark.parametrize('outcome', ['noEcho', 'wrongEcho'])
+def test_send_advisory_without_matching_echo_remains_uncertain(tmp_path, monkeypatch, outcome):
+    monkeypatch.setattr(ask, 'ECHO_PROBE_TIMEOUT_SECONDS', 0.5)
+    errors = []
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'level': 4, 'afterSend': _PRO_ADVISORY, outcome: True},
+        expect_failure='echo_timeout', expected_submission='uncertain', errors=errors,
+        timeout_seconds=5, attachment=True, conversation_id=_CONVERSATION_ID,
+    ))
+    assert 'advisory' in errors[0] and 'resend' in errors[0]
+    assert actions.count(['attach', 'Pro']) == actions.count(['send', 'Pro']) == 1
+    assert actions.count(['click', 'Got it']) == 1
+
+
+@pytest.mark.parametrize('heading', ['Your session has expired.', 'Log in to ChatGPT'])
+def test_send_login_dialog_requires_sign_in_without_dismissal(tmp_path, heading):
+    dialog = f'<div role="dialog"><h2>{heading}</h2><button>Log in</button><button>OK</button></div>'
+    errors = []
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'level': 4, 'afterSend': dialog}, expect_failure='session_expired',
+        expected_submission='uncertain', errors=errors, timeout_seconds=5,
+    ))
+    assert 'sign in' in errors[0] or 'gptpro login' in errors[0]
+    assert [action[0] for action in actions[actions.index(['send', 'Pro']):]] == ['send', 'prepare', 'shown']
+
+
+@pytest.mark.parametrize(('heading', 'reset'), [
+    ('You’ve reached your Pro usage limit.', 'Your limit resets at 4:30 PM.'),
+    ('Usage limit reached', 'Your limit resets at private-account-details.'),
+])
+def test_send_limit_dialog_reports_only_a_safe_reset(tmp_path, caplog, heading, reset):
+    dialog = f'<div role="alertdialog"><h2>{heading}</h2><p>{reset}</p><button>Upgrade</button></div>'
+    errors = []
+    actions = asyncio.run(_run_ask(
+        tmp_path, {'level': 4, 'afterSend': dialog}, expect_failure='rate_limited_timeout',
+        expected_submission='uncertain', errors=errors, timeout_seconds=5,
+    ))
+    assert 'limit' in errors[0] and 'reset' in errors[0]
+    assert ('4:30 PM' in errors[0]) == ('4:30 PM' in reset)
+    assert 'private-account-details' not in errors[0] + caplog.text
+    assert [action[0] for action in actions[actions.index(['send', 'Pro']):]] == ['send', 'prepare', 'shown']
+
+
+@pytest.mark.parametrize(('dialog', 'failure'), [
+    ('<div role="dialog">Accept terms<button>Got it</button></div>', 'submit_failed'),
+    ('<div role="dialog">Confirm subscription<button>Upgrade</button></div>', 'submit_failed'),
+    ('<div role="dialog"><h2>Session expired</h2><button>OK</button></div>', 'session_expired'),
+    (_PRO_ADVISORY, 'submit_failed'),
+    ('<div id="challenge-form"></div>' + _PRO_ADVISORY, 'challenge'),
+])
+def test_pre_send_dialog_never_authorizes_a_click_or_escape(tmp_path, dialog, failure):
+    config = {'level': 4, 'beforeSend': dialog}
+    actions = asyncio.run(_run_ask(tmp_path, config, expect_failure=failure))
+    assert ['input', 'Pro'] in actions
+    assert all(action[0] in ('open', 'input') for action in actions)
+
+
+@pytest.mark.parametrize('changed', ['draft', 'thread', 'form'])
+def test_send_advisory_requires_original_submission_context(tmp_path, changed):
+    config = {'level': 4, 'afterSend': _PRO_ADVISORY, 'changed': changed}
+    actions = asyncio.run(_run_ask(
+        tmp_path, config, expect_failure='echo_timeout', expected_submission='uncertain', timeout_seconds=5,
+    ))
+    assert [action[0] for action in actions[actions.index(['send', 'Pro']):]] == ['send', 'prepare', 'shown']
+
+
+_EMBEDDED_ADVISORY = '<div data-chatgpt-search-unit-key="existing:assistant">' + _PRO_ADVISORY + '</div>'
+_HIDDEN_ADVISORY = '<div hidden>' + _PRO_ADVISORY + '</div>'
+
+
+@pytest.mark.parametrize(('dialog', 'stream_id'), [
+    pytest.param(_PRO_ADVISORY, _CONVERSATION_ID, id='advisory'),
+    pytest.param(_EMBEDDED_ADVISORY, _CONVERSATION_ID, id='embedded'),
+    pytest.param(_HIDDEN_ADVISORY, _CONVERSATION_ID, id='hidden'),
+    pytest.param(_EMBEDDED_ADVISORY, None, id='embedded-no-stream'),
+    pytest.param(_HIDDEN_ADVISORY, None, id='hidden-no-stream'),
+])
+def test_send_in_flight_waits_for_nonce_echo_without_clicking(tmp_path, dialog, stream_id):
+    config = {'level': 4, 'afterSend': dialog, 'streamId': stream_id, 'alreadySending': True}
+    actions = asyncio.run(_run_ask(tmp_path, config, timeout_seconds=5))
+    assert [action[0] for action in actions[actions.index(['send', 'Pro']):]] == ['send', 'prepare', 'shown']
+
+
+@pytest.mark.parametrize(('dialog', 'endpoint'), [
+    pytest.param('<div role="dialog">Unexpected dialog<button>OK</button></div>', 'stream', id='unknown'),
+    pytest.param(_PRO_ADVISORY, 'stream', id='advisory'),
+    pytest.param(_PRO_ADVISORY, 'report', id='advisory-without-stream'),
+])
+def test_http_rate_limit_takes_precedence_over_send_dialog(tmp_path, monkeypatch, dialog, endpoint):
+    monkeypatch.setattr(ask, 'rate_limit_delay_ms', lambda retry_after_ms: 100)
+    config = {'level': 4, 'afterSend': dialog, 'rateLimited': endpoint}
+    actions = asyncio.run(_run_ask(
+        tmp_path, config, expect_failure='rate_limited_timeout', expected_submission='uncertain',
+        timeout_seconds=5,
+    ))
+    assert [action[0] for action in actions[actions.index(['send', 'Pro']):]] == ['send', 'prepare', 'shown']
+
+
+def test_http_rate_limit_after_advisory_is_not_an_echo_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(ask, 'rate_limit_delay_ms', lambda retry_after_ms: 100)
+    monkeypatch.setattr(ask, 'ECHO_PROBE_TIMEOUT_SECONDS', 0.4)
+    monkeypatch.setattr(ask, 'ECHO_RENDER_TIMEOUT_SECONDS', 1)
+    config = {'level': 4, 'afterSend': _PRO_ADVISORY, 'rateLimited': 'after'}
+    actions = asyncio.run(_run_ask(
+        tmp_path, config, expect_failure='rate_limited_timeout', expected_submission='uncertain',
+        timeout_seconds=5,
+    ))
+    assert actions.count(['click', 'Got it']) == actions.count(['send', 'Pro']) == 1
 
 
 @pytest.mark.parametrize('replacement', ['close', 'key'])

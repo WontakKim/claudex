@@ -43,14 +43,13 @@ from claudex.gptpro.retry import (
 from claudex.gptpro.selectors import (
     ASSISTANT_MESSAGE_SELECTOR,
     CHALLENGE_DOM_PROBE_JS,
-    DISMISS_MODAL_PROBE_JS,
     MESSAGE_ID_ATTRIBUTE,
-    MODAL_BUTTON_TEXTS,
     MODAL_SELECTOR,
     PAGE_FETCH_PROBE_JS,
     PRO_CONTROLS_JS,
     RELOCK_USER_ECHO_PROBE_JS,
     SEND_BUTTON_READY_PROBE_JS,
+    SEND_DIALOG_PROBE_JS,
     STOP_BUTTON_SELECTOR,
     TOP_LEVEL_USER_IDS_PROBE_JS,
     TURN_STATE_PROBE_JS,
@@ -433,6 +432,7 @@ class _AskExecution:
         self.handled_strong_signal = 0
         self.active_page_fetch_url: str | None = None
         self.has_submitted = False
+        self.advisory_attempted_at: float | None = None
         self.has_locked_user_echo = False
         self._is_detach_requested = False
         self.finished_turn: AssistantTurn | None = None
@@ -1561,43 +1561,6 @@ class _AskExecution:
             )
         self._settle_rediscovered("composer", "success")
 
-    async def _dismiss_modal(self) -> None:
-        try:
-            action = await self._await_page_operation(
-                self.page.evaluate(
-                    DISMISS_MODAL_PROBE_JS,
-                    {
-                        "modalSelector": MODAL_SELECTOR,
-                        "buttonTexts": list(MODAL_BUTTON_TEXTS),
-                    },
-                )
-            )
-            if action == "none":
-                return
-            if action == "escape":
-                await self._await_page_operation(
-                    self.page.keyboard.press("Escape")
-                )
-            if action not in ("clicked", "escape"):
-                return
-            await self._pause(MODAL_SETTLE_SECONDS)
-            is_visible = await self._await_page_operation(
-                self.page.evaluate(
-                    VISIBLE_MODAL_PROBE_JS,
-                    {"modalSelector": MODAL_SELECTOR},
-                )
-            )
-        except _DeadlineExpired:
-            raise
-        except Exception as exc:
-            raise GptProAskError(
-                "submit_failed", "could not dismiss the send modal"
-            ) from exc
-        if is_visible:
-            raise GptProAskError(
-                "submit_failed", "a visible modal still blocks the send button"
-            )
-
     async def _missing_ready_attachments(self) -> list[str]:
         if not self.attachment_ready_counts:
             return []
@@ -1738,7 +1701,7 @@ class _AskExecution:
             raise GptProAskError(
                 "submit_failed", "a client submission attempt is already reserved",
             )
-        await self._dismiss_modal()
+        await self._check_send_dialog()
         await self._ensure_composer_form_current()
         await self._wait_for_send_ready()
         await self._process_network_actions()
@@ -1774,6 +1737,7 @@ class _AskExecution:
                 raise GptProAskError(
                     "submit_failed", "a client submission attempt is already reserved",
                 )
+            await self._check_send_dialog()
             pro_state = await self._pro_state()
             if self.has_submitted:
                 raise GptProAskError(
@@ -1821,16 +1785,97 @@ class _AskExecution:
         )
         return result if isinstance(result, str) and result else None
 
+    async def _check_send_dialog(self, pre_ids: list[str] | None = None) -> None:
+        from playwright.async_api import Error as PlaywrightError
+
+        try:
+            state = await self._await_page_operation(
+                self.page.evaluate(SEND_DIALOG_PROBE_JS, {"origin": TRUSTED_ORIGIN})
+            )
+        except PlaywrightError as exc:
+            if pre_ids is not None:
+                raise
+            raise GptProAskError("submit_failed", "could not inspect dialogs before Send") from exc
+        if state == "none":
+            if (self.advisory_attempted_at is not None and not self.has_correlated_request
+                    and not self.network.saw_rate_limit
+                    and _monotonic() - self.advisory_attempted_at >= ECHO_PROBE_TIMEOUT_SECONDS):
+                raise GptProAskError(
+                    "echo_timeout", "could not confirm the original turn after the Pro usage advisory. "
+                    "Check the conversation; do not resend the prompt.",
+                )
+            return
+        await self._check_authenticated()
+        if await self._probe_challenge():
+            raise GptProChallengeError("Cloudflare challenge detected during submission")
+        await self._process_network_actions()
+        if self.network.saw_rate_limit and state in ("advisory", "blocked"):
+            raise GptProAskError(
+                "rate_limited_timeout", "ChatGPT rate limited the request and a dialog blocks progress. "
+                "Wait, then check the conversation; do not resend the prompt.",
+            )
+        if state == "advisory" and self.has_correlated_request:
+            # An in-flight turn can render behind the advisory. Observe, never advance it again.
+            if (self.response_wait_started_at is not None
+                    and _monotonic() - self.response_wait_started_at < ECHO_PROBE_TIMEOUT_SECONDS):
+                return
+        elif pre_ids is not None and state == "advisory" and self.advisory_attempted_at is None:
+            # Navigation can destroy the evaluation context after the click but before its result.
+            self.advisory_attempted_at = _monotonic()
+            state = await self._await_page_operation(self.page.evaluate(SEND_DIALOG_PROBE_JS, {
+                "origin": TRUSTED_ORIGIN,
+                "path": f"/c/{self.network.conversation_id}" if self.network.conversation_id else "/",
+                "form": self.composer_form_handle,
+                "composerSelector": self.composer_selector,
+                "prompt": self.prompt,
+                "userSelector": USER_MESSAGE_SELECTOR,
+                "idAttribute": MESSAGE_ID_ATTRIBUTE,
+                "preIds": pre_ids,
+            }))
+            if state == "acknowledged":
+                self._status("acknowledged the Pro usage advisory; waiting for the original user turn")
+                return
+        if state == "login":
+            raise GptProSessionExpiredError()
+        if isinstance(state, dict) and state.get("limitReached") is True:
+            reset = state.get("reset")
+            guidance = (
+                f"wait for the reset at {reset} shown in ChatGPT"
+                if reset else "check ChatGPT for the reset time"
+            )
+            raise GptProAskError(
+                "rate_limited_timeout", f"ChatGPT reports a usage limit has been reached; {guidance}. "
+                "Check the conversation before considering another submission.",
+            )
+        if pre_ids is None:
+            raise GptProAskError("submit_failed", "a ChatGPT dialog blocks Send; check it in ChatGPT")
+        if state == "none" or (
+            state == "advisory" and self.advisory_attempted_at is not None
+            and _monotonic() - self.advisory_attempted_at < MODAL_SETTLE_SECONDS
+        ):
+            return
+        raise GptProAskError(
+            "echo_timeout", "a ChatGPT dialog interrupted Send; submission is uncertain. "
+            "Check the conversation; do not resend the prompt.",
+        )
+
     async def _wait_for_echo(
         self, pre_ids: list[str], timeout_seconds: float
     ) -> str | None:
         end = min(self.deadline, _monotonic() + timeout_seconds)
+        next_auth_check = _monotonic()
         while _monotonic() < end:
             await self._process_network_actions()
             self._maybe_heartbeat()
             try:
                 echo_id = await self._probe_echo_once(pre_ids)
-            except _DeadlineExpired:
+                if echo_id is not None:
+                    return echo_id
+                if _monotonic() >= next_auth_check or AUTH_PATH_FRAGMENT in _page_url(self.page):
+                    await self._check_authenticated()
+                    next_auth_check = _monotonic() + ECHO_PROBE_TIMEOUT_SECONDS
+                await self._check_send_dialog(pre_ids)
+            except (_DeadlineExpired, GptProAskError):
                 raise
             except Exception as exc:
                 if _is_navigation_destroyed_error(exc):
@@ -1839,8 +1884,6 @@ class _AskExecution:
                 raise GptProAskError(
                     "echo_timeout", "could not inspect the submitted user turn"
                 ) from exc
-            if echo_id is not None:
-                return echo_id
             await self._pause(min(POLL_INTERVAL_SECONDS, end - _monotonic()))
         self._ensure_deadline()
         return None

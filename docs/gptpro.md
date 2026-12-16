@@ -35,9 +35,10 @@ not contact ChatGPT, so a valid `status` does not prove that ChatGPT still
 accepts the session. `claudex-gateway gptpro ask "<question>"` runs one
 foreground ask in a new conversation, without attachments or MCP job handles.
 
-Each ask checks the browser profile's cookies. If the gateway reads them and
-finds no ChatGPT authentication cookie, the ask fails with `session_expired`
-before prompt entry. If Playwright cannot read the cookies, the gateway logs a
+Each ask checks the browser profile's cookies before entering the prompt and
+rechecks while waiting for the submitted turn to appear. If the gateway reads
+them and finds no ChatGPT authentication cookie, the ask fails with
+`session_expired`. If Playwright cannot read the cookies, the gateway logs a
 warning and continues. A login page or a rejected session still triggers
 `session_expired`. Run `login` again after `session_expired`, even if `status`
 reports a valid saved session: the session file is written at sign-in and does
@@ -424,6 +425,28 @@ changed or cannot be verified, it stops without clicking Send, changing the
 setting again, or re-entering the prompt. A failure at this point has
 `evidence.submission: not_attempted`. Read-only recovery does not use the
 picker or change effort.
+
+### If a dialog interrupts Send
+
+Before Send, the gateway stops at a blocking dialog without dismissing it or
+submitting the question (`evidence.submission: not_attempted`). After Send, it
+can acknowledge **Pro consumes usage faster** by clicking **Got it** once while
+the original draft is still in place. This warning says Pro may use up the
+allowance sooner, not that the limit has been reached. The gateway waits for
+the original turn. It never chooses **Adjust effort** or clicks Send again.
+
+A recognized sign-in prompt means `session_expired`; run
+`claudex-gateway gptpro login` again. If the gateway recognizes a dialog saying
+that the usage limit has been reached, it reports `rate_limited_timeout`.
+Wait for the reset. Check `error_message` for a reset time or consult ChatGPT
+if it isn't shown.
+
+An unrecognized or persistent dialog after Send, or no sign of continuation
+after **Got it**, can cause `echo_timeout`. Neither a retained draft nor a
+missing turn proves that ChatGPT did not receive the question. If submission
+is `uncertain`, use [read-only recovery](#evidence-and-failed-turn-recovery)
+when the thread and nonce are known. Otherwise, inspect the conversation in
+ChatGPT rather than resending the question.
 
 ### Completed answer verification
 

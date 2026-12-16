@@ -31,7 +31,6 @@ USER_MESSAGE_SELECTOR = '[data-chatgpt-search-unit-key$=":user"]'
 ASSISTANT_MESSAGE_SELECTOR = '[data-chatgpt-search-unit-key$=":assistant"]'
 MESSAGE_ID_ATTRIBUTE = "data-chatgpt-search-message-ids"
 MODAL_SELECTOR = '[id*="modal"], [role="dialog"]'
-MODAL_BUTTON_TEXTS = ("Got it", "OK")
 
 CHALLENGE_DOM_PROBE_JS = r"""
 () => {
@@ -85,33 +84,6 @@ COMPOSER_READBACK_PROBE_JS = r"""
 }
 """
 
-DISMISS_MODAL_PROBE_JS = r"""
-(args) => {
-  const isVisible = (element) => {
-    const style = getComputedStyle(element);
-    const rect = element.getBoundingClientRect();
-    return style.display !== 'none' &&
-      style.visibility !== 'hidden' &&
-      Number(style.opacity) !== 0 &&
-      rect.width > 0 && rect.height > 0;
-  };
-  const modal = Array.from(document.querySelectorAll(args.modalSelector))
-    .find((element) => isVisible(element));
-  if (!modal) return 'none';
-  const button = Array.from(modal.querySelectorAll('button')).find((candidate) =>
-    isVisible(candidate) && args.buttonTexts.some((text) =>
-      text.toLowerCase() ===
-        (candidate.innerText || candidate.textContent || '').trim().toLowerCase()
-    )
-  );
-  if (button) {
-    button.click();
-    return 'clicked';
-  }
-  return 'escape';
-}
-"""
-
 VISIBLE_MODAL_PROBE_JS = r"""
 (args) => Array.from(document.querySelectorAll(args.modalSelector)).some((element) => {
   const style = getComputedStyle(element);
@@ -121,6 +93,85 @@ VISIBLE_MODAL_PROBE_JS = r"""
     Number(style.opacity) !== 0 &&
     rect.width > 0 && rect.height > 0;
 })
+"""
+
+SEND_DIALOG_PROBE_JS = r"""
+(args) => {
+  const visible = element => {
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 &&
+      element.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
+      !element.closest('[hidden], [inert], [aria-hidden="true"]');
+  };
+  const content = '[data-chatgpt-search-unit-key], [data-message-author-role], [contenteditable], ' +
+    '[role="textbox"], article, pre, code, blockquote, nav, aside, [role="menu"]';
+  const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog')]
+    .filter(element => visible(element) && !element.closest(content));
+  if (!dialogs.length) return 'none';
+  if (dialogs.length !== 1 || window !== top || location.origin !== args.origin) return 'blocked';
+  const dialog = dialogs[0];
+  if (dialog.querySelector(content)) return 'blocked';
+
+  // innerText includes screen-reader-only labels and zero-opacity text.
+  const displayedText = root => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const parts = [];
+    while (walker.nextNode()) {
+      const owner = walker.currentNode.parentElement;
+      if (visible(owner) && !owner.closest('.sr-only') && getComputedStyle(owner).clipPath === 'none') {
+        parts.push(walker.currentNode.data);
+      }
+    }
+    return parts.join(' ').trim().replace(/\s+/g, ' ');
+  };
+  const lines = dialog.innerText.trim().split(/\n+/).map(line => line.trim());
+  const heading = lines[0];
+  const displayed = displayedText(dialog);
+  if (!displayed.startsWith(heading)) return 'blocked';
+  if (/^(?:your )?session (?:has )?expired[.!]?$/i.test(heading) ||
+      /^(?:please )?(?:log|sign) in(?: to (?:ChatGPT|continue)| again)?[.!]?$/i.test(heading)) {
+    return 'login';
+  }
+  if (/^(?:Pro (?:usage )?|usage )limit reached[.!]?$/i.test(heading) ||
+      /^you(?:['’]ve| have) (?:reached|hit) (?:your|the) (?:Pro (?:usage )?|usage )limit(?: for Pro)?[.!]?$/i.test(heading)) {
+    // Only an unambiguous clock reading may leave the page, never arbitrary dialog content.
+    const resetTime = /^(?:your (?:usage )?limit )?resets at ((?:1[0-2]|0?[1-9]):[0-5]\d [AP]M)\.?$/i;
+    const resets = lines.filter(line => displayed.includes(line)).map(line => resetTime.exec(line)).filter(Boolean);
+    return {limitReached: true, reset: resets.length === 1 ? resets[0][1] : null};
+  }
+  const title = 'Pro consumes usage faster';
+  const notice = 'Pro thinks more to help with challenging tasks, so you may reach your usage limit sooner.';
+  const advisory = `${title} ${title} ${notice} Adjust effort Got it Close dialog`;
+  if (!dialog.matches('[role="dialog"]') || dialog.closest('form') || lines.join(' ') !== advisory ||
+      !displayed.includes(notice) || dialog.querySelector(
+        'form, input, select, textarea, a[href], iframe, [role="button"]:not(button), button[role]:not([role="button"])'
+      )) {
+    return 'blocked';
+  }
+  const buttons = [...dialog.querySelectorAll('button')];
+  const labels = ['Adjust effort', 'Got it', 'Close dialog'];
+  if (buttons.length !== labels.length || buttons.some((button, index) =>
+      !visible(button) || button.innerText.trim() !== labels[index])) return 'blocked';
+  const button = buttons[1];
+  if (displayedText(button) !== 'Got it' || button.form ||
+      button.matches(':disabled, [type="submit"], [form], [aria-labelledby], [data-disabled]') ||
+      button.closest('[aria-disabled="true"]') || (button.ariaLabel && button.ariaLabel !== 'Got it')) return 'blocked';
+  const rect = button.getBoundingClientRect();
+  if (!button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))) {
+    return 'blocked';
+  }
+  if (!args.form) return 'advisory';
+
+  // Recheck ownership and the untouched draft in the same DOM task as the only click.
+  const editors = document.querySelectorAll(args.composerSelector);
+  const normalize = value => value.replace(/\r\n?/g, '\n').replace(/\n+/g, '\n');
+  if (location.pathname !== args.path || editors.length !== 1 || editors[0].closest('form') !== args.form ||
+      normalize(editors[0].value ?? editors[0].innerText) !== normalize(args.prompt) ||
+      [...document.querySelectorAll(args.userSelector)].some(user =>
+        !args.preIds.includes(user.getAttribute(args.idAttribute)))) return 'blocked';
+  button.click();
+  return 'acknowledged';
+}
 """
 
 SEND_BUTTON_READY_PROBE_JS = r"""
