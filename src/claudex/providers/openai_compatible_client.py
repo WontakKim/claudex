@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass
-from typing import Any, Generic, TypeVar
+from typing import Any
 
 import httpx
 
-from claudex.config.schema import OpenAICompatibleProvider
+from claudex.config.schema import ModelPolicy, OpenAICompatibleProvider
 from claudex.providers.client_support import (
     coerce_context_window,
     fetch_models_list,
@@ -19,55 +19,38 @@ from claudex.providers.client_support import (
 from claudex.providers.model_catalog_cache import ModelCatalogCache
 from claudex.upstream_errors import UpstreamError
 
-_T = TypeVar("_T")
-
 
 @dataclass(frozen=True, slots=True)
-class _SelectorRule(Generic[_T]):
-    value: _T
-    exact_target: str | None = None
-    pattern: re.Pattern[str] | None = None
+class _ReasoningRule:
+    selector: str | re.Pattern[str]
+    effort_map: dict[str, str] | None
+    summary: bool | None
 
     def matches(self, target: str) -> bool:
-        if self.pattern is not None:
-            return self.pattern.fullmatch(target) is not None
-        return target == self.exact_target
+        if isinstance(self.selector, str):
+            return target == self.selector
+        return self.selector.fullmatch(target) is not None
 
 
 def _compile_provider_rules(
-    provider_name: str,
-    rules: Mapping[str, _T] | None,
-    *,
-    copy_value: Callable[[_T], _T] | None = None,
-) -> tuple[_SelectorRule[_T], ...]:
-    """Snapshot and compile ordered selector rules scoped to one provider."""
-    compiled: list[_SelectorRule[_T]] = []
-    for selector, raw_value in (rules or {}).items():
-        if selector.startswith("^"):
-            # Bind regex rules to their literal provider prefix so an
-            # alternation in the model expression cannot match another provider.
-            provider, separator, _ = selector[1:].partition(":")
-            if not separator or provider != provider_name:
-                continue
-            value = copy_value(raw_value) if copy_value is not None else raw_value
-            compiled.append(_SelectorRule(value=value, pattern=re.compile(selector)))
+    provider_name: str, policies: Mapping[str, ModelPolicy]
+) -> tuple[_ReasoningRule, ...]:
+    rules = []
+    for selector, policy in policies.items():
+        # A regex alternation in the model expression cannot select another provider.
+        if not selector.removeprefix("^").startswith(f"{provider_name}:"):
             continue
-        provider, separator, _ = selector.partition(":")
-        if not separator or provider != provider_name:
+        reasoning = policy.get("reasoning")
+        if reasoning is None:
             continue
-        value = copy_value(raw_value) if copy_value is not None else raw_value
-        compiled.append(_SelectorRule(value=value, exact_target=selector))
-    return tuple(compiled)
-
-
-def _select_first_match(
-    rules: tuple[_SelectorRule[_T], ...],
-    target: str,
-) -> _T | None:
-    for rule in rules:
-        if rule.matches(target):
-            return rule.value
-    return None
+        rules.append(
+            _ReasoningRule(
+                selector=re.compile(selector) if selector.startswith("^") else selector,
+                effort_map=dict(reasoning["effort_map"]) if "effort_map" in reasoning else None,
+                summary=reasoning.get("summary"),
+            )
+        )
+    return tuple(rules)
 
 
 class OpenAICompatibleUpstreamError(UpstreamError):
@@ -81,27 +64,36 @@ class OpenAICompatibleClient:
         provider: OpenAICompatibleProvider,
         http_client: httpx.AsyncClient,
         *,
-        model_reasoning_effort_map: Mapping[str, Mapping[str, str]] | None = None,
-        model_reasoning_summary_map: Mapping[str, bool] | None = None,
+        model_policies: Mapping[str, ModelPolicy] | None = None,
     ) -> None:
         self._name = name
         self._base_url = provider.base_url
         self._api_key = provider.api_key
         self._reasoning_effort_map = dict(provider.reasoning_effort_map)
-        self._model_reasoning_effort_rules = _compile_provider_rules(
-            name,
-            model_reasoning_effort_map,
-            copy_value=dict,
-        )
-        self._model_reasoning_summary_rules = _compile_provider_rules(
-            name,
-            model_reasoning_summary_map,
-        )
+        self._reasoning_rules = _compile_provider_rules(name, model_policies or {})
         self._http_client = http_client
         self._context_windows: ModelCatalogCache[int] = ModelCatalogCache(
             self._fetch_context_windows,
             expected_errors=(OpenAICompatibleUpstreamError, httpx.HTTPError),
         )
+
+    def _select_reasoning(self, model: object) -> tuple[dict[str, str] | None, bool | None]:
+        if not isinstance(model, str) or not model:
+            return None, None
+        target = f"{self._name}:{model}"
+        effort_map = None
+        summary = None
+        for rule in self._reasoning_rules:
+            if not rule.matches(target):
+                continue
+            # Only absence leaves a property open to later rules; {} and False win.
+            if effort_map is None:
+                effort_map = rule.effort_map
+            if summary is None:
+                summary = rule.summary
+            if effort_map is not None and summary is not None:
+                break
+        return effort_map, summary
 
     async def stream_responses(
         self, payload: dict[str, Any], session_id: str
@@ -109,40 +101,21 @@ class OpenAICompatibleClient:
         """POST a Responses payload and yield each SSE data event as a dict."""
         reasoning = payload.get("reasoning")
         if isinstance(reasoning, dict):
-            model = payload.get("model")
-            target = (
-                f"{self._name}:{model}"
-                if isinstance(model, str) and model
-                else None
-            )
+            effort_map, summary = self._select_reasoning(payload.get("model"))
             effort = reasoning.get("effort")
             mapped_effort = effort
             if isinstance(effort, str):
-                target_effort_map = (
-                    _select_first_match(self._model_reasoning_effort_rules, target)
-                    if target is not None
-                    else None
-                )
-                if target_effort_map is not None and effort in target_effort_map:
-                    mapped_effort = target_effort_map[effort]
-                elif effort in self._reasoning_effort_map:
-                    mapped_effort = self._reasoning_effort_map[effort]
-            should_remove_summary = (
-                target is not None
-                and _select_first_match(self._model_reasoning_summary_rules, target)
-                is False
-                and "summary" in reasoning
-            )
-            if mapped_effort != effort or should_remove_summary:
+                if effort_map is not None and effort in effort_map:
+                    mapped_effort = effort_map[effort]
+                else:
+                    mapped_effort = self._reasoning_effort_map.get(effort, effort)
+            if mapped_effort != effort or (summary is False and "summary" in reasoning):
                 updated_reasoning = dict(reasoning)
                 if mapped_effort != effort:
                     updated_reasoning["effort"] = mapped_effort
-                if should_remove_summary:
+                if summary is False:
                     updated_reasoning.pop("summary", None)
-                payload = {
-                    **payload,
-                    "reasoning": updated_reasoning,
-                }
+                payload = {**payload, "reasoning": updated_reasoning}
         headers = self._base_headers()
         async with aclosing(
             stream_sse_events(

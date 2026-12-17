@@ -312,8 +312,7 @@ def create_app(config: GatewayConfig, daemon_nonce: str | None = None) -> Starle
                                 name,
                                 provider,
                                 http_client,
-                                model_reasoning_effort_map=config.model_reasoning_effort_map,
-                                model_reasoning_summary_map=config.model_reasoning_summary_map,
+                                model_policies=config.model_policies,
                             )
                         elif isinstance(provider, AnthropicCompatibleProvider):
                             custom_provider_clients[name] = AnthropicCompatibleClient(

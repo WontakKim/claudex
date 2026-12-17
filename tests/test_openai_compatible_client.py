@@ -485,95 +485,179 @@ def test_translated_effort_is_mapped_after_global_override(
 
 
 @pytest.mark.parametrize(
-    (
-        "provider_name",
-        "model",
-        "provider_map",
-        "model_map",
-        "reasoning",
-        "expected_reasoning",
-    ),
+    ("provider_name", "model", "provider_map", "policies", "reasoning", "expected_reasoning"),
     [
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"medium": "high"},
-            {"custom:vendor/model-a": {"medium": "low"}},
-            {"effort": "medium", "summary": "auto"},
-            {"effort": "low", "summary": "auto"},
+            "custom", "vendor/model-a", {"medium": "high"},
+            {"custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium", "summary": "auto"}, {"effort": "low", "summary": "auto"},
             id="exact-target-overrides-provider-map",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"xhigh": "high"},
-            {"custom:vendor/model-a": {"medium": "low"}},
-            {"effort": "xhigh", "summary": "auto"},
-            {"effort": "high", "summary": "auto"},
+            "custom", "vendor/model-a", {"xhigh": "high"},
+            {"custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "xhigh", "summary": "auto"}, {"effort": "high", "summary": "auto"},
             id="missing-effort-in-target-map-falls-back-to-provider-map",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"medium": "low"},
-            {"custom:vendor/model-a": {}},
-            {"effort": "medium"},
-            {"effort": "low"},
+            "custom", "vendor/model-a", {"medium": "low"},
+            {"custom:vendor/model-a": {"reasoning": {"effort_map": {}}}},
+            {"effort": "medium"}, {"effort": "low"},
             id="empty-target-map-adds-no-overrides",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"low": "high"},
-            {"custom:vendor/model-a": {"medium": "low"}},
-            {"effort": "medium"},
-            {"effort": "low"},
+            "custom", "vendor/model-a", {"low": "high"},
+            {"custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium"}, {"effort": "low"},
             id="target-result-never-chains-into-provider-map",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {},
-            {"custom:vendor/model-a": {"medium": "low", "low": "high"}},
-            {"effort": "medium"},
-            {"effort": "low"},
+            "custom", "vendor/model-a", {},
+            {"custom:vendor/model-a": {
+                "reasoning": {"effort_map": {"medium": "low", "low": "high"}},
+            }},
+            {"effort": "medium"}, {"effort": "low"},
             id="target-result-never-chains-within-target-map",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"xhigh": "high"},
-            {"custom:vendor/model-a": {"medium": "low"}},
-            {"effort": "max"},
-            {"effort": "max"},
+            "custom", "vendor/model-a", {"xhigh": "high"},
+            {"custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "max"}, {"effort": "max"},
             id="unmapped-effort-is-preserved",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a-mini",
-            {"medium": "high"},
-            {"custom:vendor/model-a": {"medium": "low"}},
-            {"effort": "medium"},
-            {"effort": "high"},
+            "custom", "vendor/model-a-mini", {"medium": "high"},
+            {"custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium"}, {"effort": "high"},
             id="prefix-model-does-not-match-exact-target",
         ),
         pytest.param(
-            "other",
-            "vendor/model-a",
-            {"medium": "high"},
-            {"custom:vendor/model-a": {"medium": "low"}},
-            {"effort": "medium"},
-            {"effort": "high"},
+            "other", "vendor/model-a", {"medium": "high"},
+            {"custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium"}, {"effort": "high"},
             id="other-provider-does-not-match-exact-target",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"medium": "high"},
-            {"custom:vendor/model-a": {"medium": "low"}},
-            None,
-            None,
+            "custom", "vendor/model-a", {"medium": "high"},
+            {"custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            None, None,
             id="none-reasoning-is-preserved",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {"medium": "high"},
+            {"^custom:vendor/model-[ab]$": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium", "summary": "auto"}, {"effort": "low", "summary": "auto"},
+            id="regex-matches-target-model-a",
+        ),
+        pytest.param(
+            "custom", "vendor/model-b", {"medium": "high"},
+            {"^custom:vendor/model-[ab]$": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium", "summary": "auto"}, {"effort": "low", "summary": "auto"},
+            id="regex-matches-target-model-b",
+        ),
+        pytest.param(
+            "custom", "vendor/model-c", {"medium": "high"},
+            {"^custom:vendor/model-[ab]$": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium", "summary": "auto"}, {"effort": "high", "summary": "auto"},
+            id="regex-no-match-falls-back-to-provider-map",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a-mini", {"medium": "high"},
+            {"^custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium"}, {"effort": "high"},
+            id="regex-uses-full-match-not-substring",
+        ),
+        pytest.param(
+            "custom", "vendor/modelXa", {"medium": "high"},
+            {"custom:vendor/model.a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium"}, {"effort": "high"},
+            id="exact-key-treats-dot-literally-no-match",
+        ),
+        pytest.param(
+            "custom", "vendor/model.a", {"medium": "high"},
+            {"custom:vendor/model.a": {"reasoning": {"effort_map": {"medium": "low"}}}},
+            {"effort": "medium"}, {"effort": "low"},
+            id="exact-key-treats-dot-literally-match",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {"medium": "high"},
+            {
+                "^custom:vendor/.*": {"reasoning": {"effort_map": {"medium": "low"}}},
+                "custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "none"}}},
+            },
+            {"effort": "medium"}, {"effort": "low"},
+            id="broad-regex-before-exact-shadows-exact",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {"medium": "high"},
+            {
+                "custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "none"}}},
+                "^custom:vendor/.*": {"reasoning": {"effort_map": {"medium": "low"}}},
+            },
+            {"effort": "medium"}, {"effort": "none"},
+            id="exact-before-broad-regex-wins",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {"medium": "high"},
+            {
+                "^custom:vendor/model-.*": {"reasoning": {"effort_map": {"medium": "low"}}},
+                "^custom:vendor/model-a$": {"reasoning": {"effort_map": {"medium": "none"}}},
+            },
+            {"effort": "medium"}, {"effort": "low"},
+            id="overlapping-regexes-first-wins",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {"xhigh": "high"},
+            {
+                "^custom:vendor/model-a$": {"reasoning": {"effort_map": {"medium": "low"}}},
+                "^custom:vendor/.*": {"reasoning": {"effort_map": {"xhigh": "none"}}},
+            },
+            {"effort": "xhigh"}, {"effort": "high"},
+            id="first-match-missing-effort-falls-back-to-provider-not-later-rule",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {"xhigh": "high"},
+            {
+                "^custom:vendor/.*": {"reasoning": {"effort_map": {"medium": "low"}}},
+                "custom:vendor/model-a": {"reasoning": {"effort_map": {"xhigh": "none"}}},
+            },
+            {"effort": "xhigh"}, {"effort": "high"},
+            id="first-regex-missing-effort-shadows-later-exact-rule",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {"medium": "high"},
+            {
+                "^custom:vendor/model-a$": {"reasoning": {"effort_map": {}}},
+                "custom:vendor/model-a": {"reasoning": {"effort_map": {"medium": "low"}}},
+            },
+            {"effort": "medium"}, {"effort": "high"},
+            id="first-match-empty-map-falls-back-to-provider-not-later-rule",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {},
+            {
+                "^custom:vendor/model-a$": {"reasoning": {"effort_map": {}}},
+                "^custom:vendor/.*": {"reasoning": {"effort_map": {"medium": "low"}}},
+            },
+            {"effort": "medium"}, {"effort": "medium"},
+            id="first-match-empty-map-without-provider-map-preserves-original",
+        ),
+        pytest.param(
+            "other", "vendor/model-b", {"medium": "high"},
+            {"^custom:vendor/model-a|other:vendor/model-b": {
+                "reasoning": {"effort_map": {"medium": "low"}},
+            }},
+            {"effort": "medium"}, {"effort": "high"},
+            id="regex-alternation-cannot-leak-across-providers",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {"low": "high"},
+            {
+                "^custom:vendor/model-a$": {"reasoning": {"effort_map": {"medium": "low"}}},
+                "^custom:vendor/.*": {"reasoning": {"effort_map": {"low": "none"}}},
+            },
+            {"effort": "medium"}, {"effort": "low"},
+            id="selected-rule-never-chains-into-later-rule-or-provider-map",
         ),
     ],
 )
@@ -581,399 +665,12 @@ def test_target_reasoning_effort_precedence_and_non_mutation(
     provider_name: str,
     model: str,
     provider_map: dict[str, str],
-    model_map: dict[str, dict[str, str]],
+    policies: dict[str, Any],
     reasoning: Any,
     expected_reasoning: Any,
 ) -> None:
     captured: list[dict[str, Any]] = []
-    payload: dict[str, Any] = {
-        "model": model,
-        "reasoning": reasoning,
-        "input": [],
-        "stream": True,
-    }
-    original_payload = json.loads(json.dumps(payload))
-    mutable_model_map = {k: dict(v) for k, v in model_map.items()}
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(json.loads(request.content))
-        return httpx.Response(200, content=_sse([]))
-
-    async def scenario() -> None:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-            provider = replace(_provider(), reasoning_effort_map=provider_map)
-            client = OpenAICompatibleClient(
-                provider_name,
-                provider,
-                http_client,
-                model_reasoning_effort_map=mutable_model_map,
-            )
-            mutable_model_map.clear()
-            await _collect(client, payload)
-
-    asyncio.run(scenario())
-    assert captured == [{**original_payload, "reasoning": expected_reasoning}]
-    assert payload == original_payload
-
-
-@pytest.mark.parametrize(
-    (
-        "provider_name",
-        "model",
-        "summary_map",
-        "effort_map",
-        "payload_reasoning",
-        "has_reasoning_key",
-        "expected_reasoning",
-    ),
-    [
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"custom:vendor/model-a": False},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high"},
-            id="false-removes-only-summary",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"custom:vendor/model-a": False},
-            {"custom:vendor/model-a": {"medium": "low"}},
-            {"effort": "medium", "summary": "auto"},
-            True,
-            {"effort": "low"},
-            id="false-combines-independently-with-effort-map",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"custom:vendor/model-a": False},
-            {},
-            {"summary": "auto"},
-            True,
-            {},
-            id="false-removes-summary-when-effort-absent",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"custom:vendor/model-a": False},
-            {},
-            {"effort": "high"},
-            True,
-            {"effort": "high"},
-            id="false-is-noop-when-summary-absent",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"custom:vendor/model-a": False},
-            {},
-            None,
-            True,
-            None,
-            id="false-preserves-none-reasoning",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"custom:vendor/model-a": False},
-            {},
-            None,
-            False,
-            None,
-            id="false-does-not-create-missing-reasoning",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"custom:vendor/model-a": True},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high", "summary": "auto"},
-            id="true-preserves-summary",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"custom:vendor/model-a": True},
-            {},
-            {"effort": "high"},
-            True,
-            {"effort": "high"},
-            id="true-does-not-inject-missing-summary",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high", "summary": "auto"},
-            id="absent-entry-preserves-summary",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a-mini",
-            {"custom:vendor/model-a": False},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high", "summary": "auto"},
-            id="prefix-model-preserves-summary",
-        ),
-        pytest.param(
-            "other",
-            "vendor/model-a",
-            {"custom:vendor/model-a": False},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high", "summary": "auto"},
-            id="other-provider-preserves-summary",
-        ),
-    ],
-)
-def test_target_reasoning_summary_policy_preserves_other_fields_and_does_not_mutate(
-    provider_name: str,
-    model: str,
-    summary_map: dict[str, bool],
-    effort_map: dict[str, dict[str, str]],
-    payload_reasoning: Any,
-    has_reasoning_key: bool,
-    expected_reasoning: Any,
-) -> None:
-    captured: list[dict[str, Any]] = []
-    payload: dict[str, Any] = {
-        "model": model,
-        "include": ["reasoning.encrypted_content"],
-        "input": [
-            {
-                "type": "reasoning",
-                "summary": [{"type": "summary_text", "text": "prior thought"}],
-                "encrypted_content": "sig-1",
-            },
-            {"role": "user", "content": "Hello"},
-        ],
-        "stream": True,
-    }
-    if has_reasoning_key:
-        payload["reasoning"] = payload_reasoning
-    original_payload = json.loads(json.dumps(payload))
-    mutable_summary_map = dict(summary_map)
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(json.loads(request.content))
-        return httpx.Response(200, content=_sse([]))
-
-    async def scenario() -> None:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-            client = OpenAICompatibleClient(
-                provider_name,
-                _provider(),
-                http_client,
-                model_reasoning_effort_map=effort_map,
-                model_reasoning_summary_map=mutable_summary_map,
-            )
-            mutable_summary_map.clear()
-            await _collect(client, payload)
-
-    asyncio.run(scenario())
-    expected_payload = json.loads(json.dumps(original_payload))
-    if has_reasoning_key:
-        expected_payload["reasoning"] = expected_reasoning
-    assert captured == [expected_payload]
-    assert payload == original_payload
-
-
-@pytest.mark.parametrize(
-    (
-        "provider_name",
-        "model",
-        "provider_map",
-        "model_map",
-        "reasoning",
-        "expected_reasoning",
-    ),
-    [
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"medium": "high"},
-            {"^custom:vendor/model-[ab]$": {"medium": "low"}},
-            {"effort": "medium", "summary": "auto"},
-            {"effort": "low", "summary": "auto"},
-            id="regex-matches-target-model-a",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-b",
-            {"medium": "high"},
-            {"^custom:vendor/model-[ab]$": {"medium": "low"}},
-            {"effort": "medium", "summary": "auto"},
-            {"effort": "low", "summary": "auto"},
-            id="regex-matches-target-model-b",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-c",
-            {"medium": "high"},
-            {"^custom:vendor/model-[ab]$": {"medium": "low"}},
-            {"effort": "medium", "summary": "auto"},
-            {"effort": "high", "summary": "auto"},
-            id="regex-no-match-falls-back-to-provider-map",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a-mini",
-            {"medium": "high"},
-            {"^custom:vendor/model-a": {"medium": "low"}},
-            {"effort": "medium"},
-            {"effort": "high"},
-            id="regex-uses-full-match-not-substring",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/modelXa",
-            {"medium": "high"},
-            {"custom:vendor/model.a": {"medium": "low"}},
-            {"effort": "medium"},
-            {"effort": "high"},
-            id="exact-key-treats-dot-literally-no-match",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model.a",
-            {"medium": "high"},
-            {"custom:vendor/model.a": {"medium": "low"}},
-            {"effort": "medium"},
-            {"effort": "low"},
-            id="exact-key-treats-dot-literally-match",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"medium": "high"},
-            {
-                "^custom:vendor/.*": {"medium": "low"},
-                "custom:vendor/model-a": {"medium": "none"},
-            },
-            {"effort": "medium"},
-            {"effort": "low"},
-            id="broad-regex-before-exact-shadows-exact",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"medium": "high"},
-            {
-                "custom:vendor/model-a": {"medium": "none"},
-                "^custom:vendor/.*": {"medium": "low"},
-            },
-            {"effort": "medium"},
-            {"effort": "none"},
-            id="exact-before-broad-regex-wins",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"medium": "high"},
-            {
-                "^custom:vendor/model-.*": {"medium": "low"},
-                "^custom:vendor/model-a$": {"medium": "none"},
-            },
-            {"effort": "medium"},
-            {"effort": "low"},
-            id="overlapping-regexes-first-wins",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"xhigh": "high"},
-            {
-                "^custom:vendor/model-a$": {"medium": "low"},
-                "^custom:vendor/.*": {"xhigh": "none"},
-            },
-            {"effort": "xhigh"},
-            {"effort": "high"},
-            id="first-match-missing-effort-falls-back-to-provider-not-later-rule",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"xhigh": "high"},
-            {
-                "^custom:vendor/.*": {"medium": "low"},
-                "custom:vendor/model-a": {"xhigh": "none"},
-            },
-            {"effort": "xhigh"},
-            {"effort": "high"},
-            id="first-regex-missing-effort-shadows-later-exact-rule",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"medium": "high"},
-            {
-                "^custom:vendor/model-a$": {},
-                "custom:vendor/model-a": {"medium": "low"},
-            },
-            {"effort": "medium"},
-            {"effort": "high"},
-            id="first-match-empty-map-falls-back-to-provider-not-later-rule",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {},
-            {
-                "^custom:vendor/model-a$": {},
-                "^custom:vendor/.*": {"medium": "low"},
-            },
-            {"effort": "medium"},
-            {"effort": "medium"},
-            id="first-match-empty-map-without-provider-map-preserves-original",
-        ),
-        pytest.param(
-            "other",
-            "vendor/model-b",
-            {"medium": "high"},
-            {
-                "^custom:vendor/model-a|other:vendor/model-b": {"medium": "low"},
-            },
-            {"effort": "medium"},
-            {"effort": "high"},
-            id="regex-alternation-cannot-leak-across-providers",
-        ),
-        pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"low": "high"},
-            {
-                "^custom:vendor/model-a$": {"medium": "low"},
-                "^custom:vendor/.*": {"low": "none"},
-            },
-            {"effort": "medium"},
-            {"effort": "low"},
-            id="selected-rule-never-chains-into-later-rule-or-provider-map",
-        ),
-    ],
-)
-def test_ordered_pattern_reasoning_effort_selection(
-    provider_name: str,
-    model: str,
-    provider_map: dict[str, str],
-    model_map: dict[str, dict[str, str]],
-    reasoning: Any,
-    expected_reasoning: Any,
-) -> None:
-    captured: list[dict[str, Any]] = []
-    payload: dict[str, Any] = {
+    payload = {
         "model": model,
         "reasoning": reasoning,
         "include": ["reasoning.encrypted_content"],
@@ -981,7 +678,6 @@ def test_ordered_pattern_reasoning_effort_selection(
         "stream": True,
     }
     original_payload = json.loads(json.dumps(payload))
-    mutable_model_map = {k: dict(v) for k, v in model_map.items()}
 
     async def handler(request: httpx.Request) -> httpx.Response:
         captured.append(json.loads(request.content))
@@ -991,14 +687,11 @@ def test_ordered_pattern_reasoning_effort_selection(
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
             provider = replace(_provider(), reasoning_effort_map=provider_map)
             client = OpenAICompatibleClient(
-                provider_name,
-                provider,
-                http_client,
-                model_reasoning_effort_map=mutable_model_map,
+                provider_name, provider, http_client, model_policies=policies
             )
-            for inner in mutable_model_map.values():
-                inner["medium"] = "max"
-            mutable_model_map.clear()
+            for policy in policies.values():
+                policy["reasoning"]["effort_map"]["medium"] = "max"
+            policies.clear()
             await _collect(client, payload)
 
     asyncio.run(scenario())
@@ -1008,141 +701,179 @@ def test_ordered_pattern_reasoning_effort_selection(
 
 @pytest.mark.parametrize(
     (
-        "provider_name",
-        "model",
-        "summary_map",
-        "effort_map",
-        "payload_reasoning",
-        "has_reasoning_key",
-        "expected_reasoning",
+        "provider_name", "model", "policies", "payload_reasoning",
+        "has_reasoning_key", "expected_reasoning",
     ),
     [
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"^custom:vendor/model-[ab]$": False},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high"},
+            "custom", "vendor/model-a",
+            {"custom:vendor/model-a": {"reasoning": {"summary": False}}},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high"},
+            id="false-removes-only-summary",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {
+                "^custom:vendor/model-a$": {"reasoning": {"effort_map": {"medium": "low"}}},
+                "^custom:vendor/.*": {"reasoning": {"summary": False}},
+            },
+            {"effort": "medium", "summary": "auto"}, True, {"effort": "low"},
+            id="effort-first-still-selects-later-summary",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {
+                "^custom:vendor/.*": {"reasoning": {"summary": False}},
+                "^custom:vendor/model-a$": {"reasoning": {"effort_map": {"medium": "low"}}},
+            },
+            {"effort": "medium", "summary": "auto"}, True, {"effort": "low"},
+            id="summary-first-still-selects-later-effort",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {"custom:vendor/model-a": {
+                "reasoning": {"summary": False, "effort_map": {"medium": "low"}},
+            }},
+            {"effort": "medium", "summary": "auto"}, True, {"effort": "low"},
+            id="false-combines-independently-with-effort-map",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {"custom:vendor/model-a": {"reasoning": {"summary": False}}},
+            {"summary": "auto"}, True, {},
+            id="false-removes-summary-when-effort-absent",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {"custom:vendor/model-a": {"reasoning": {"summary": False}}},
+            {"effort": "high"}, True, {"effort": "high"},
+            id="false-is-noop-when-summary-absent",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {"custom:vendor/model-a": {"reasoning": {"summary": False}}},
+            None, True, None,
+            id="false-preserves-none-reasoning",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {"custom:vendor/model-a": {"reasoning": {"summary": False}}},
+            None, False, None,
+            id="false-does-not-create-missing-reasoning",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {"custom:vendor/model-a": {"reasoning": {"summary": True}}},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high", "summary": "auto"},
+            id="true-preserves-summary",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {"custom:vendor/model-a": {"reasoning": {"summary": True}}},
+            {"effort": "high"}, True, {"effort": "high"},
+            id="true-does-not-inject-missing-summary",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a", {},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high", "summary": "auto"},
+            id="absent-entry-preserves-summary",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a-mini",
+            {"custom:vendor/model-a": {"reasoning": {"summary": False}}},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high", "summary": "auto"},
+            id="prefix-model-preserves-summary",
+        ),
+        pytest.param(
+            "other", "vendor/model-a",
+            {"custom:vendor/model-a": {"reasoning": {"summary": False}}},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high", "summary": "auto"},
+            id="other-provider-preserves-summary",
+        ),
+        pytest.param(
+            "custom", "vendor/model-a",
+            {"^custom:vendor/model-[ab]$": {"reasoning": {"summary": False}}},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high"},
             id="regex-false-removes-only-summary",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-c",
-            {"^custom:vendor/model-[ab]$": False},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high", "summary": "auto"},
+            "custom", "vendor/model-c",
+            {"^custom:vendor/model-[ab]$": {"reasoning": {"summary": False}}},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high", "summary": "auto"},
             id="regex-no-match-preserves-summary",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a-mini",
-            {"^custom:vendor/model-a": False},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high", "summary": "auto"},
+            "custom", "vendor/model-a-mini",
+            {"^custom:vendor/model-a": {"reasoning": {"summary": False}}},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high", "summary": "auto"},
             id="regex-uses-full-match-not-substring",
         ),
         pytest.param(
-            "custom",
-            "vendor/modelXa",
-            {"custom:vendor/model.a": False},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high", "summary": "auto"},
+            "custom", "vendor/modelXa",
+            {"custom:vendor/model.a": {"reasoning": {"summary": False}}},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high", "summary": "auto"},
             id="exact-key-treats-dot-literally-no-match",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
+            "custom", "vendor/model-a",
             {
-                "^custom:vendor/.*": False,
-                "custom:vendor/model-a": True,
+                "^custom:vendor/.*": {"reasoning": {"summary": False}},
+                "custom:vendor/model-a": {"reasoning": {"summary": True}},
             },
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high"},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high"},
             id="false-before-true-broad-shadows-exact",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
+            "custom", "vendor/model-a",
             {
-                "custom:vendor/model-a": True,
-                "^custom:vendor/.*": False,
+                "custom:vendor/model-a": {"reasoning": {"summary": True}},
+                "^custom:vendor/.*": {"reasoning": {"summary": False}},
             },
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high", "summary": "auto"},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high", "summary": "auto"},
             id="true-before-false-exact-wins",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
+            "custom", "vendor/model-a",
             {
-                "^custom:vendor/model-.*": False,
-                "^custom:vendor/model-a$": True,
+                "^custom:vendor/model-.*": {"reasoning": {"summary": False}},
+                "^custom:vendor/model-a$": {"reasoning": {"summary": True}},
             },
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high"},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high"},
             id="overlapping-regexes-false-before-true-removes-summary",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"^custom:vendor/.*": False},
-            {"^custom:vendor/model-a$": {"medium": "low"}},
-            {"effort": "medium", "summary": "auto"},
-            True,
-            {"effort": "low"},
-            id="independent-summary-and-effort-rules",
-        ),
-        pytest.param(
-            "other",
-            "vendor/model-b",
-            {"^custom:vendor/model-a|other:vendor/model-b": False},
-            {},
-            {"effort": "high", "summary": "auto"},
-            True,
-            {"effort": "high", "summary": "auto"},
+            "other", "vendor/model-b",
+            {"^custom:vendor/model-a|other:vendor/model-b": {"reasoning": {"summary": False}}},
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high", "summary": "auto"},
             id="regex-alternation-cannot-leak-across-providers",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"^custom:vendor/.*": False},
-            {},
-            {"effort": "high"},
-            True,
-            {"effort": "high"},
+            "custom", "vendor/model-a",
+            {"^custom:vendor/.*": {"reasoning": {"summary": False}}},
+            {"effort": "high"}, True, {"effort": "high"},
             id="false-match-without-summary-does-not-inject-fields",
         ),
         pytest.param(
-            "custom",
-            "vendor/model-a",
-            {"^custom:vendor/.*": False},
-            {},
-            None,
-            False,
-            None,
+            "custom", "vendor/model-a",
+            {"^custom:vendor/.*": {"reasoning": {"summary": False}}},
+            None, False, None,
             id="false-match-without-reasoning-does-not-inject-fields",
+        ),
+        pytest.param(
+            "custom", "vendor/model.v1:beta",
+            {
+                "custom:vendor/model.v1:beta": {"context_window": 128000},
+                r"^custom:vendor/model\.v1:.*$": {"reasoning": {"summary": False}},
+            },
+            {"effort": "high", "summary": "auto"}, True, {"effort": "high"},
+            id="context-only-exact-does-not-shadow-regex-on-final-id-with-colon",
         ),
     ],
 )
-def test_ordered_pattern_reasoning_summary_selection(
+def test_target_reasoning_summary_policy_preserves_other_fields_and_does_not_mutate(
     provider_name: str,
     model: str,
-    summary_map: dict[str, bool],
-    effort_map: dict[str, dict[str, str]],
+    policies: dict[str, Any],
     payload_reasoning: Any,
     has_reasoning_key: bool,
     expected_reasoning: Any,
@@ -1164,7 +895,6 @@ def test_ordered_pattern_reasoning_summary_selection(
     if has_reasoning_key:
         payload["reasoning"] = payload_reasoning
     original_payload = json.loads(json.dumps(payload))
-    mutable_summary_map = dict(summary_map)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         captured.append(json.loads(request.content))
@@ -1173,13 +903,12 @@ def test_ordered_pattern_reasoning_summary_selection(
     async def scenario() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
             client = OpenAICompatibleClient(
-                provider_name,
-                _provider(),
-                http_client,
-                model_reasoning_effort_map=effort_map,
-                model_reasoning_summary_map=mutable_summary_map,
+                provider_name, _provider(), http_client, model_policies=policies
             )
-            mutable_summary_map.clear()
+            for policy in policies.values():
+                if "reasoning" in policy:
+                    policy["reasoning"].clear()
+            policies.clear()
             await _collect(client, payload)
 
     asyncio.run(scenario())

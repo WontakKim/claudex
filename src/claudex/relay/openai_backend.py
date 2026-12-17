@@ -57,9 +57,9 @@ async def _resolve_context_window(
     provider: str,
     upstream_model: str,
 ) -> int | None:
-    override = config.context_window_map.get(f"{provider}:{upstream_model}")
-    if override is not None:
-        return override
+    policy = config.model_policies.get(f"{provider}:{upstream_model}")
+    if policy is not None and "context_window" in policy:
+        return policy["context_window"]
     return await transport.context_window(upstream_model)
 
 

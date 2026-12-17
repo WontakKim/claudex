@@ -767,7 +767,7 @@ def test_codex_pre_stream_overflow_uses_catalog_context_window() -> None:
 def test_codex_pre_stream_overflow_uses_context_window_override() -> None:
     config = GatewayConfig(
         model_map={"opus": "codex:gpt-5.6-sol"},
-        context_window_map={"codex:gpt-5.6-sol": 872000},
+        model_policies={"codex:gpt-5.6-sol": {"context_window": 872000}},
     )
     client, stub = _gateway(
         config,
@@ -793,7 +793,7 @@ def test_codex_pre_stream_overflow_uses_context_window_override() -> None:
 def test_context_window_override_requires_exact_upstream_slug() -> None:
     config = GatewayConfig(
         model_map={"opus": "codex:gpt-5.6-sol"},
-        context_window_map={"codex:gpt-5.6": 872000},
+        model_policies={"codex:gpt-5.6": {"context_window": 872000}},
     )
     client, stub = _gateway(
         config,
@@ -901,7 +901,7 @@ def test_streaming_mid_stream_overflow_uses_context_window_override(
 ) -> None:
     config = GatewayConfig(
         model_map={"opus": "codex:gpt-5.6-sol"},
-        context_window_map={"codex:gpt-5.6-sol": 872000},
+        model_policies={"codex:gpt-5.6-sol": {"context_window": 872000}},
     )
     body = _message_body("claude-opus-4-6")
     body["stream"] = True
@@ -2189,7 +2189,7 @@ def test_responses_backend_translates_then_awaits_adapter_and_uses_bound_transpo
     )
     config = GatewayConfig(
         model_map={"opus": f"{provider}:{upstream_model}"},
-        context_window_map={f"{provider}:{upstream_model}": 100_000},
+        model_policies={f"{provider}:{upstream_model}": {"context_window": 100_000}},
         custom_providers=custom_providers,
     )
     client, codex_transport = _gateway(
@@ -2462,7 +2462,7 @@ def test_context_window_override_is_scoped_to_provider() -> None:
     custom_stub = StubOpenAICompatibleClient()
     config = GatewayConfig(
         model_map={"opus": "wrtn:gpt-5.5"},
-        context_window_map={"codex:gpt-5.5": 872000},
+        model_policies={"codex:gpt-5.5": {"context_window": 872000}},
         custom_providers={"wrtn": _custom_provider()},
     )
     client, _ = _gateway(
@@ -3380,7 +3380,9 @@ def test_compaction_trigger_uses_context_window_override() -> None:
 
     config = _compaction_config(
         {"opus": "codex:gpt-5.1-codex-max"},
-        context_window_map={"codex:gpt-5.1-codex-max": estimated_prompt_tokens + 1},
+        model_policies={
+            "codex:gpt-5.1-codex-max": {"context_window": estimated_prompt_tokens + 1},
+        },
     )
     client, stub = _gateway(
         config,

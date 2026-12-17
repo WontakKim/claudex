@@ -99,64 +99,6 @@ def test_model_names_must_not_be_empty(monkeypatch: pytest.MonkeyPatch) -> None:
         GatewayConfig.from_env()
 
 
-def test_context_window_map_is_accepted_from_env(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("CLAUDEX_CONTEXT_WINDOW_MAP", '{"codex:gpt-5.6-sol": 872000}')
-    assert GatewayConfig.from_env().context_window_map == {"codex:gpt-5.6-sol": 872000}
-
-
-def test_malformed_context_window_map_json_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("CLAUDEX_CONTEXT_WINDOW_MAP", "{not json")
-    with pytest.raises(ConfigError, match="CLAUDEX_CONTEXT_WINDOW_MAP"):
-        GatewayConfig.from_env()
-
-
-@pytest.mark.parametrize("raw", ["[]", '"gpt-5.6-sol"', "872000", "null"])
-def test_non_object_context_window_map_fails(
-    monkeypatch: pytest.MonkeyPatch, raw: str
-) -> None:
-    monkeypatch.setenv("CLAUDEX_CONTEXT_WINDOW_MAP", raw)
-    with pytest.raises(ConfigError, match="CLAUDEX_CONTEXT_WINDOW_MAP"):
-        GatewayConfig.from_env()
-
-
-@pytest.mark.parametrize("value", [None, "872000", True, 0, -1, 872000.5])
-def test_context_window_map_values_must_be_positive_integers(
-    monkeypatch: pytest.MonkeyPatch, value: object
-) -> None:
-    monkeypatch.setenv(
-        "CLAUDEX_CONTEXT_WINDOW_MAP", json.dumps({"codex:gpt-5.6-sol": value})
-    )
-    with pytest.raises(ConfigError, match="CLAUDEX_CONTEXT_WINDOW_MAP"):
-        GatewayConfig.from_env()
-
-
-def test_context_window_map_keys_must_be_strings(tmp_path: Path) -> None:
-    with pytest.raises(ConfigError, match="context_window_map"):
-        GatewayConfig._from_sources(
-            {"context_window_map": {1: 872000}}, tmp_path / "settings.json"
-        )
-
-
-@pytest.mark.parametrize("target", ["code:gpt-5.6-sol", "gpt-5.6-sol"])
-def test_context_window_map_keys_require_known_provider_prefix(
-    monkeypatch: pytest.MonkeyPatch, target: str
-) -> None:
-    monkeypatch.setenv(
-        "CLAUDEX_CONTEXT_WINDOW_MAP", json.dumps({target: 872000})
-    )
-
-    with pytest.raises(ConfigError) as error:
-        GatewayConfig.from_env()
-
-    message = str(error.value)
-    assert f"model target {target!r}" in message
-    assert "known providers: codex, kimi, grok" in message
-
-
 class TestSettingsFile:
     @staticmethod
     def _write(tmp_path: Path, payload: object) -> Path:
@@ -178,58 +120,32 @@ class TestSettingsFile:
         assert config.port == 9090
         assert config.model_map == {"haiku": "codex:gpt-5.6-luna"}
 
-    def test_context_window_map_applies_with_native_values(
-        self, tmp_path: Path
-    ) -> None:
+    def test_model_policies_accept_native_context_window(self, tmp_path: Path) -> None:
         settings_file = self._write(
-            tmp_path, {"context_window_map": {"codex:gpt-5.6-sol": 872000}}
+            tmp_path, {"model_policies": {"codex:sample": {"context_window": 128000}}}
         )
 
-        assert GatewayConfig.load(settings_file).context_window_map == {
-            "codex:gpt-5.6-sol": 872000
+        assert GatewayConfig.load(settings_file).model_policies == {
+            "codex:sample": {"context_window": 128000}
         }
 
-    def test_context_window_map_env_overrides_settings_file(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    def test_model_policies_env_replaces_whole_file_value(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         settings_file = self._write(
-            tmp_path, {"context_window_map": {"codex:gpt-5.6-sol": 272000}}
+            tmp_path, {"model_policies": {"codex:sample": {"context_window": 128000}}}
         )
         monkeypatch.setenv(
-            "CLAUDEX_CONTEXT_WINDOW_MAP", '{"codex:gpt-5.6-sol": 872000}'
+            "CLAUDEX_MODEL_POLICIES", '{"grok:other": {"context_window": 64000}}'
         )
 
-        assert GatewayConfig.load(settings_file).context_window_map == {
-            "codex:gpt-5.6-sol": 872000
+        assert GatewayConfig.load(settings_file).model_policies == {
+            "grok:other": {"context_window": 64000}
         }
 
-    def test_empty_context_window_map_env_overrides_settings_file(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        settings_file = self._write(
-            tmp_path, {"context_window_map": {"codex:gpt-5.6-sol": 872000}}
-        )
-        monkeypatch.setenv("CLAUDEX_CONTEXT_WINDOW_MAP", "")
-
-        assert GatewayConfig.load(settings_file).context_window_map == {}
-
-    @pytest.mark.parametrize(
-        "value", [["gpt-5.6-sol"], {"codex:gpt-5.6-sol": True}]
-    )
-    def test_invalid_context_window_map_setting_fails(
-        self, tmp_path: Path, value: object
-    ) -> None:
-        settings_file = self._write(tmp_path, {"context_window_map": value})
-
-        with pytest.raises(ConfigError, match='settings.json key "context_window_map"'):
-            GatewayConfig.load(settings_file)
-
-    def test_null_context_window_map_setting_means_no_overrides(
-        self, tmp_path: Path
-    ) -> None:
-        settings_file = self._write(tmp_path, {"context_window_map": None})
-
-        assert GatewayConfig.load(settings_file).context_window_map == {}
+        for empty in ("", "{}"):
+            monkeypatch.setenv("CLAUDEX_MODEL_POLICIES", empty)
+            assert GatewayConfig.load(settings_file).model_policies == {}
 
     def test_env_overrides_settings_file(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -682,20 +598,20 @@ class TestCustomProviders:
         }
         assert config.route_providers == (*BUILTIN_ROUTE_PROVIDERS, "wrtn")
 
-    def test_context_window_map_accepts_builtin_and_custom_provider_prefixes(
+    def test_model_policies_canonicalize_exact_builtin_and_custom_targets(
         self, tmp_path: Path
     ) -> None:
         payload = self._payload()
-        payload["context_window_map"] = {
-            "grok:shared-model": 500000,
-            "wrtn:shared-model": 600000,
+        payload["model_policies"] = {
+            "grok:shared-model": {"context_window": 500000},
+            " wrtn : shared-model ": {"context_window": 600000},
         }
 
         config = GatewayConfig.load(self._write(tmp_path, payload))
 
-        assert config.context_window_map == {
-            "grok:shared-model": 500000,
-            "wrtn:shared-model": 600000,
+        assert config.model_policies == {
+            "grok:shared-model": {"context_window": 500000},
+            "wrtn:shared-model": {"context_window": 600000},
         }
 
     def test_env_json_string_form_is_parsed(
@@ -837,9 +753,9 @@ class TestCustomProviders:
                 },
             },
             "model_map": {"haiku": "messages-api:claude-haiku"},
-            "context_window_map": {
-                "responses-api:gpt-model": 128000,
-                "messages-api:claude-haiku": 200000,
+            "model_policies": {
+                "responses-api:gpt-model": {"context_window": 128000},
+                "messages-api:claude-haiku": {"context_window": 200000},
             },
         }
 
@@ -864,9 +780,9 @@ class TestCustomProviders:
         assert config.mapped_route("claude-haiku-4-5") == RouteTarget(
             "messages-api", "claude-haiku"
         )
-        assert config.context_window_map == {
-            "responses-api:gpt-model": 128000,
-            "messages-api:claude-haiku": 200000,
+        assert config.model_policies == {
+            "responses-api:gpt-model": {"context_window": 128000},
+            "messages-api:claude-haiku": {"context_window": 200000},
         }
 
     def test_cross_family_duplicate_provider_name_fails_at_boot(
@@ -1858,438 +1774,263 @@ def _custom_providers_fixture() -> dict[str, object]:
     }
 
 
-def test_model_reasoning_maps_default_to_empty(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
+def test_model_policies_default_to_empty(tmp_path: Path) -> None:
+    assert GatewayConfig.from_env().model_policies == {}
     settings_file = tmp_path / "settings.json"
     settings_file.write_text("{}")
-
-    config = GatewayConfig.load(settings_file)
-
-    assert config.model_reasoning_effort_map == {}
-    assert config.model_reasoning_summary_map == {}
+    assert GatewayConfig.load(settings_file).model_policies == {}
 
 
-@pytest.mark.parametrize("source", ["file", "env"])
-def test_model_reasoning_maps_load_valid_targets_and_open_ended_model_ids(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+@pytest.mark.parametrize("raw", ["{not json", "[]", '"str"', "123", "null"])
+def test_model_policies_reject_invalid_env_json(
+    monkeypatch: pytest.MonkeyPatch, raw: str
 ) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
-    effort_map = {
-        "custom:vendor/model-a": {"medium": "low", "xhigh": "high"},
-        " custom : org/future-model:v2 ": {"none": "low", "max": "none"},
-        "custom:empty-override": {},
-    }
-    summary_map = {
-        "custom:vendor/model-a": False,
-        " custom : org/future-model:v2 ": True,
-    }
+    monkeypatch.setenv("CLAUDEX_MODEL_POLICIES", raw)
+    with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES"):
+        GatewayConfig.from_env()
+
+
+@pytest.mark.parametrize("value", [None, [], "{}", "", 1, True])
+def test_model_policies_require_native_object(tmp_path: Path, value: object) -> None:
     settings_file = tmp_path / "settings.json"
-    if source == "env":
-        settings_file.write_text(
-            json.dumps({"custom_providers": _custom_providers_fixture()})
-        )
-        monkeypatch.setenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", json.dumps(effort_map))
-        monkeypatch.setenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", json.dumps(summary_map))
-    else:
-        settings_file.write_text(
-            json.dumps(
-                {
-                    "custom_providers": _custom_providers_fixture(),
-                    "model_reasoning_effort_map": effort_map,
-                    "model_reasoning_summary_map": summary_map,
-                }
-            )
-        )
-
-    config = GatewayConfig.load(settings_file)
-
-    assert config.model_reasoning_effort_map == {
-        "custom:vendor/model-a": {"medium": "low", "xhigh": "high"},
-        "custom:org/future-model:v2": {"none": "low", "max": "none"},
-        "custom:empty-override": {},
-    }
-    assert config.model_reasoning_summary_map == {
-        "custom:vendor/model-a": False,
-        "custom:org/future-model:v2": True,
-    }
-
-
-def test_model_reasoning_maps_env_overrides_and_empty_env_clears_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    settings_file = tmp_path / "settings.json"
-    settings_file.write_text(
-        json.dumps(
-            {
-                "custom_providers": _custom_providers_fixture(),
-                "model_reasoning_effort_map": {"custom:model-a": {"medium": "low"}},
-                "model_reasoning_summary_map": {"custom:model-a": False},
-            }
-        )
-    )
-    monkeypatch.setenv(
-        "CLAUDEX_MODEL_REASONING_EFFORT_MAP",
-        json.dumps({"custom:model-b": {"xhigh": "high"}}),
-    )
-    monkeypatch.setenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", "")
-
-    config = GatewayConfig.load(settings_file)
-
-    assert config.model_reasoning_effort_map == {"custom:model-b": {"xhigh": "high"}}
-    assert config.model_reasoning_summary_map == {}
-
-    monkeypatch.setenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", "")
-    monkeypatch.setenv(
-        "CLAUDEX_MODEL_REASONING_SUMMARY_MAP",
-        json.dumps({"custom:model-b": True}),
-    )
-
-    config = GatewayConfig.load(settings_file)
-
-    assert config.model_reasoning_effort_map == {}
-    assert config.model_reasoning_summary_map == {"custom:model-b": True}
-
-
-@pytest.mark.parametrize(
-    "setting_key,valid_value",
-    [
-        ("model_reasoning_effort_map", {"medium": "low"}),
-        ("model_reasoning_summary_map", False),
-    ],
-)
-@pytest.mark.parametrize(
-    "target",
-    [
-        "model-a",
-        "custom:",
-        "custom:   ",
-        "unknown:model-a",
-        "codex:gpt-5.6-sol",
-        "kimi:k2.5",
-        "grok:grok-4",
-        "claude:claude-sonnet-4-6",
-        "anthropic:claude-sonnet-4-6",
-        "anthro:model-a",
-    ],
-)
-def test_model_reasoning_maps_reject_non_applicable_or_malformed_targets(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    setting_key: str,
-    valid_value: object,
-    target: str,
-) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
-    settings_file = tmp_path / "settings.json"
-    settings_file.write_text(
-        json.dumps(
-            {
-                "custom_providers": _custom_providers_fixture(),
-                setting_key: {target: valid_value},
-            }
-        )
-    )
-
-    with pytest.raises(ConfigError, match=setting_key):
+    settings_file.write_text(json.dumps({"model_policies": value}))
+    with pytest.raises(ConfigError, match='settings.json key "model_policies"'):
         GatewayConfig.load(settings_file)
 
 
-@pytest.mark.parametrize(
-    "setting_key,entry_value",
-    [
-        ("model_reasoning_effort_map", {"medium": "low"}),
-        ("model_reasoning_summary_map", False),
-    ],
-)
-def test_model_reasoning_maps_reject_duplicate_canonical_targets(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    setting_key: str,
-    entry_value: object,
+@pytest.mark.parametrize("target", ["code:sample", "sample"])
+def test_model_policies_require_known_provider_prefix(
+    monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
-    settings_file = tmp_path / "settings.json"
-    settings_file.write_text(
-        json.dumps(
-            {
-                "custom_providers": _custom_providers_fixture(),
-                setting_key: {
-                    "custom:model-a": entry_value,
-                    " custom : model-a ": entry_value,
-                },
-            }
-        )
+    monkeypatch.setenv(
+        "CLAUDEX_MODEL_POLICIES", json.dumps({target: {"context_window": 128000}})
     )
+    with pytest.raises(ConfigError) as error:
+        GatewayConfig.from_env()
 
+    message = str(error.value)
+    assert "CLAUDEX_MODEL_POLICIES" in message
+    assert f"model target {target!r}" in message
+    assert "known providers: codex, kimi, grok" in message
+
+
+def test_model_policies_require_string_keys(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="model_policies"):
+        GatewayConfig._from_sources(
+            {"model_policies": {1: {"context_window": 128000}}}, tmp_path / "settings.json"
+        )
+
+
+def test_model_policies_reject_duplicate_canonical_targets(tmp_path: Path) -> None:
+    settings_file = tmp_path / "settings.json"
+    policies = {
+        "custom:model-a": {"context_window": 128000},
+        " custom : model-a ": {"context_window": 64000},
+    }
+    settings_file.write_text(json.dumps({
+        "custom_providers": _custom_providers_fixture(), "model_policies": policies
+    }))
     with pytest.raises(ConfigError, match="duplicate"):
         GatewayConfig.load(settings_file)
 
 
 @pytest.mark.parametrize(
-    "bad_value",
+    "policy", [None, 1, True, "", [], {}, {"context_window": 1, "unknown": 2}]
+)
+def test_model_policies_require_nonempty_known_fields(
+    monkeypatch: pytest.MonkeyPatch, policy: object
+) -> None:
+    monkeypatch.setenv("CLAUDEX_MODEL_POLICIES", json.dumps({"codex:sample": policy}))
+    with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES.*codex:sample"):
+        GatewayConfig.from_env()
+
+
+@pytest.mark.parametrize("value", [None, "872000", True, False, 0, -1, 872000.5])
+def test_model_policies_require_positive_integer_window(
+    monkeypatch: pytest.MonkeyPatch, value: object
+) -> None:
+    monkeypatch.setenv(
+        "CLAUDEX_MODEL_POLICIES", json.dumps({"codex:sample": {"context_window": value}})
+    )
+    with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES.*context_window"):
+        GatewayConfig.from_env()
+
+
+def test_model_policies_allow_reasoning_alongside_exact_window(tmp_path: Path) -> None:
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(json.dumps({
+        "custom_providers": _custom_providers_fixture(),
+        "model_policies": {
+            " custom : org/model.v1:v2 ": {
+                "context_window": 128000,
+                "reasoning": {"effort_map": {"none": "low", "max": "none"}, "summary": False},
+            },
+        },
+    }))
+    assert GatewayConfig.load(settings_file).model_policies == {
+        "custom:org/model.v1:v2": {
+            "context_window": 128000,
+            "reasoning": {"effort_map": {"none": "low", "max": "none"}, "summary": False},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "target",
     [
-        None,
-        [],
-        "{}",
-        "",
-        1,
-        True,
-        {"custom:model-a": None},
-        {"custom:model-a": []},
-        {"custom:model-a": "low"},
-        {"custom:model-a": 1},
-        {"custom:model-a": True},
-        {"custom:model-a": {"unknown": "low"}},
-        {"custom:model-a": {"medium": "unknown"}},
-        {"custom:model-a": {"medium": 75}},
-        {"custom:model-a": {"medium": None}},
-        {"custom:model-a": {"Medium": "low"}},
-        {"custom:model-a": {"medium": " low "}},
+        "model-a", "custom:", "custom:   ", "unknown:model-a", "codex:sample",
+        "kimi:sample", "grok:sample", "claude:sample", "anthropic:sample", "anthro:sample",
     ],
 )
-def test_model_reasoning_effort_map_rejects_invalid_types_and_values(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_value: object,
+def test_model_policies_restrict_reasoning_to_custom_responses(
+    tmp_path: Path, target: str
 ) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
     settings_file = tmp_path / "settings.json"
-    settings_file.write_text(
-        json.dumps(
-            {
-                "custom_providers": _custom_providers_fixture(),
-                "model_reasoning_effort_map": bad_value,
-            }
-        )
-    )
-
-    with pytest.raises(ConfigError, match="model_reasoning_effort_map"):
+    settings_file.write_text(json.dumps({
+        "custom_providers": _custom_providers_fixture(),
+        "model_policies": {target: {"reasoning": {"effort_map": {"medium": "low"}}}},
+    }))
+    with pytest.raises(ConfigError, match="model_policies"):
         GatewayConfig.load(settings_file)
 
 
 @pytest.mark.parametrize(
-    "bad_value",
-    [
-        None,
-        [],
-        "{}",
-        "",
-        1,
-        True,
-        {"custom:model-a": None},
-        {"custom:model-a": 0},
-        {"custom:model-a": 1},
-        {"custom:model-a": "true"},
-        {"custom:model-a": "false"},
-        {"custom:model-a": []},
-        {"custom:model-a": {}},
-    ],
+    "reasoning",
+    [None, [], "", True, 1, {}, {"effort_map": {}, "typo": False}],
 )
-def test_model_reasoning_summary_map_rejects_invalid_types_and_non_strict_booleans(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_value: object,
+def test_model_policies_require_nonempty_known_reasoning_fields(
+    monkeypatch: pytest.MonkeyPatch, reasoning: object
 ) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
-    settings_file = tmp_path / "settings.json"
-    settings_file.write_text(
-        json.dumps(
-            {
-                "custom_providers": _custom_providers_fixture(),
-                "model_reasoning_summary_map": bad_value,
-            }
-        )
+    monkeypatch.setenv("CLAUDEX_CUSTOM_PROVIDERS", json.dumps(_custom_providers_fixture()))
+    monkeypatch.setenv(
+        "CLAUDEX_MODEL_POLICIES",
+        json.dumps({"custom:sample": {"context_window": 1, "reasoning": reasoning}}),
     )
-
-    with pytest.raises(ConfigError, match="model_reasoning_summary_map"):
-        GatewayConfig.load(settings_file)
+    with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES.*reasoning"):
+        GatewayConfig.from_env()
 
 
 @pytest.mark.parametrize(
-    "env_name",
-    ["CLAUDEX_MODEL_REASONING_EFFORT_MAP", "CLAUDEX_MODEL_REASONING_SUMMARY_MAP"],
+    "effort_map",
+    [
+        None, [], "low", 1, True, {"unknown": "low"}, {"medium": "unknown"},
+        {"medium": 75}, {"medium": None}, {"Medium": "low"}, {"medium": " low "},
+    ],
 )
-@pytest.mark.parametrize("raw", ["{not json", "[]", '"str"', "123", "null"])
-def test_model_reasoning_maps_reject_malformed_or_non_object_env_json(
-    monkeypatch: pytest.MonkeyPatch, env_name: str, raw: str,
+def test_model_policies_reject_invalid_effort_map(
+    monkeypatch: pytest.MonkeyPatch, effort_map: object
 ) -> None:
-    monkeypatch.setenv(env_name, raw)
-
-    with pytest.raises(ConfigError, match=env_name):
+    monkeypatch.setenv("CLAUDEX_CUSTOM_PROVIDERS", json.dumps(_custom_providers_fixture()))
+    monkeypatch.setenv(
+        "CLAUDEX_MODEL_POLICIES",
+        json.dumps({"custom:sample": {"reasoning": {"effort_map": effort_map}}}),
+    )
+    with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES.*effort_map"):
         GatewayConfig.from_env()
 
 
 @pytest.mark.parametrize("source", ["file", "env"])
-def test_model_reasoning_maps_load_ordered_regex_and_exact_selectors_intact(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+def test_model_policies_preserve_order_and_optional_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
-    effort_map = {
-        "^custom:vendor/model-[ab]$": {"medium": "low"},
-        "custom:vendor/model.a": {"xhigh": "high"},
-        r"^custom:vendor/model\.v[0-9]+$": {},
-        "^custom:.*": {"max": "high"},
+    policies = {
+        "custom:vendor/model.z": {"reasoning": {"summary": True}},
+        r"^custom:vendor/model\.v[0-9]+:.*$": {"reasoning": {"effort_map": {}}},
+        "^custom:vendor/.*": {
+            "reasoning": {"effort_map": {"xhigh": "high", "max": "high"}, "summary": False}
+        },
+        "codex:sample": {"context_window": 64000},
     }
-    summary_map = {
-        "^custom:vendor/model-[ab]$": False,
-        "custom:vendor/model.a": True,
-        "^custom:.*": False,
-    }
-    settings_file = tmp_path / "settings.json"
+    settings = {"custom_providers": _custom_providers_fixture()}
     if source == "env":
-        settings_file.write_text(
-            json.dumps({"custom_providers": _custom_providers_fixture()})
-        )
-        monkeypatch.setenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", json.dumps(effort_map))
-        monkeypatch.setenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", json.dumps(summary_map))
+        monkeypatch.setenv("CLAUDEX_MODEL_POLICIES", json.dumps(policies))
     else:
-        settings_file.write_text(
-            json.dumps(
-                {
-                    "custom_providers": _custom_providers_fixture(),
-                    "model_reasoning_effort_map": effort_map,
-                    "model_reasoning_summary_map": summary_map,
-                }
-            )
-        )
+        settings["model_policies"] = policies
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(json.dumps(settings))
 
     config = GatewayConfig.load(settings_file)
-
-    assert list(config.model_reasoning_effort_map.items()) == list(effort_map.items())
-    assert list(config.model_reasoning_summary_map.items()) == list(summary_map.items())
+    assert list(config.model_policies.items()) == list(policies.items())
 
 
-@pytest.mark.parametrize(
-    "setting_key,valid_value",
-    [
-        ("model_reasoning_effort_map", {"medium": "low"}),
-        ("model_reasoning_summary_map", False),
-    ],
-)
+@pytest.mark.parametrize("summary", [None, 0, 1, "true", "false", [], {}])
+def test_model_policies_require_boolean_summary(
+    monkeypatch: pytest.MonkeyPatch, summary: object
+) -> None:
+    monkeypatch.setenv("CLAUDEX_CUSTOM_PROVIDERS", json.dumps(_custom_providers_fixture()))
+    monkeypatch.setenv(
+        "CLAUDEX_MODEL_POLICIES",
+        json.dumps({"custom:sample": {"reasoning": {"summary": summary}}}),
+    )
+    with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES.*summary"):
+        GatewayConfig.from_env()
+
+
 @pytest.mark.parametrize(
     "pattern",
     [
-        "^custom:[unclosed",
-        "^custom:(unclosed",
-        "^custom:vendor/*invalid(",
+        "^", "^custom", "^custom:", "^custom:   ", "^:model-a", "^ custom:model-a",
+        "^.*:model-a", "^(custom|other):model-a", "^custom?:model-a", "^unknown:model-a",
+        "^codex:sample-.*", "^anthro:model-.*",
     ],
 )
-def test_model_reasoning_maps_reject_invalid_regex_syntax_at_boot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    setting_key: str,
-    valid_value: object,
-    pattern: str,
+def test_model_policies_require_literal_responses_provider_and_pattern(
+    monkeypatch: pytest.MonkeyPatch, pattern: str
 ) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
-    settings_file = tmp_path / "settings.json"
-    settings_file.write_text(
-        json.dumps(
-            {
-                "custom_providers": _custom_providers_fixture(),
-                setting_key: {pattern: valid_value},
-            }
-        )
+    monkeypatch.setenv("CLAUDEX_CUSTOM_PROVIDERS", json.dumps(_custom_providers_fixture()))
+    monkeypatch.setenv(
+        "CLAUDEX_MODEL_POLICIES", json.dumps({pattern: {"reasoning": {"summary": False}}})
     )
+    with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES"):
+        GatewayConfig.from_env()
 
-    with pytest.raises(ConfigError, match="regex"):
-        GatewayConfig.load(settings_file)
 
-
-@pytest.mark.parametrize(
-    "setting_key,valid_value",
-    [
-        ("model_reasoning_effort_map", {"medium": "low"}),
-        ("model_reasoning_summary_map", False),
-    ],
-)
 @pytest.mark.parametrize(
     "pattern",
     [
-        "^",
-        "^custom",
-        "^custom:",
-        "^custom:   ",
-        "^:model-a",
-        "^ custom:model-a",
-        "^.*:model-a",
-        "^(custom|other):model-a",
-        "^custom?:model-a",
-        "^unknown:model-a",
-        "^codex:gpt-5.*",
-        "^anthro:model-.*",
+        "^custom:[unclosed", "^custom:(unclosed",
+        "^custom:vendor/*invalid(", "^custom:a{99999999999}",
     ],
 )
-def test_model_reasoning_maps_reject_invalid_regex_provider_scope(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    setting_key: str,
-    valid_value: object,
-    pattern: str,
+def test_model_policies_reject_invalid_regex_at_boot(
+    monkeypatch: pytest.MonkeyPatch, pattern: str
 ) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
-    settings_file = tmp_path / "settings.json"
-    settings_file.write_text(
-        json.dumps(
-            {
-                "custom_providers": _custom_providers_fixture(),
-                setting_key: {pattern: valid_value},
-            }
-        )
+    monkeypatch.setenv("CLAUDEX_CUSTOM_PROVIDERS", json.dumps(_custom_providers_fixture()))
+    monkeypatch.setenv(
+        "CLAUDEX_MODEL_POLICIES", json.dumps({pattern: {"reasoning": {"effort_map": {}}}})
     )
+    with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES.*regex"):
+        GatewayConfig.from_env()
 
-    with pytest.raises(ConfigError, match=setting_key):
-        GatewayConfig.load(settings_file)
 
-
-def test_model_reasoning_maps_preserve_declaration_order_through_settings_persistence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("include_reasoning", [False, True])
+def test_model_policies_forbid_pattern_context_windows(
+    monkeypatch: pytest.MonkeyPatch, include_reasoning: bool
 ) -> None:
-    monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
-    settings_file = tmp_path / "settings.json"
-    ordered_effort = {
-        "^custom:z-family/.*": {"xhigh": "high"},
-        "custom:z-family/model-a": {"medium": "low"},
-        "^custom:a-family/.*": {},
-        "custom:a-family/model-1": {"max": "medium"},
-    }
-    ordered_summary = {
-        "^custom:z-family/.*": False,
-        "custom:z-family/model-a": True,
-        "^custom:a-family/.*": False,
-    }
+    policy: dict[str, object] = {"context_window": 128000}
+    if include_reasoning:
+        policy["reasoning"] = {"summary": True}
+    monkeypatch.setenv("CLAUDEX_CUSTOM_PROVIDERS", json.dumps(_custom_providers_fixture()))
+    monkeypatch.setenv("CLAUDEX_MODEL_POLICIES", json.dumps({"^custom:.*": policy}))
+    with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES.*context_window"):
+        GatewayConfig.from_env()
 
+
+def test_model_policies_keep_order_across_unrelated_settings_update(tmp_path: Path) -> None:
+    settings_file = tmp_path / "settings.json"
+    policies = {
+        "^custom:z-family/.*": {"reasoning": {"effort_map": {"xhigh": "high"}}},
+        "custom:z-family/model-a": {"context_window": 128000, "reasoning": {"summary": True}},
+        "^custom:a-family/.*": {"reasoning": {"effort_map": {}, "summary": False}},
+    }
     update_settings_file(
         settings_file,
-        {
-            "custom_providers": _custom_providers_fixture(),
-            "model_reasoning_effort_map": ordered_effort,
-            "model_reasoning_summary_map": ordered_summary,
-        },
+        {"custom_providers": _custom_providers_fixture(), "model_policies": policies},
     )
-    # A subsequent unrelated settings update must also preserve rule key order.
     update_settings_file(settings_file, {"port": 9090})
 
-    persisted = json.loads(settings_file.read_text(encoding="utf-8"))
-    assert list(persisted["model_reasoning_effort_map"]) == list(ordered_effort)
-    assert list(persisted["model_reasoning_summary_map"]) == list(ordered_summary)
-
+    persisted = json.loads(settings_file.read_text())
+    assert list(persisted["model_policies"].items()) == list(policies.items())
     config = GatewayConfig.load(settings_file)
-    assert list(config.model_reasoning_effort_map) == list(ordered_effort)
-    assert list(config.model_reasoning_summary_map) == list(ordered_summary)
+    assert config.port == 9090
+    assert list(config.model_policies.items()) == list(policies.items())
