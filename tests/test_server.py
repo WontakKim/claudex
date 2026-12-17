@@ -3944,7 +3944,7 @@ def test_target_reasoning_policies_apply_across_messages_probe_and_compaction(
             "custom:vendor/model-a": {
                 "context_window": 1,
                 "reasoning": {
-                    "effort_map": {"xhigh": "low", "medium": "low", "low": "medium"},
+                    "effort_map": {"xhigh": "low", "low": "medium"},
                     "summary": False,
                 },
             },
@@ -4095,7 +4095,7 @@ def test_ordered_reasoning_patterns_apply_across_messages_probe_compaction_and_p
                     "custom:vendor/model-a": {"context_window": 1},
                     "^custom:vendor/model-a|other:vendor/model-b": {
                         "reasoning": {
-                            "effort_map": {"xhigh": "low", "medium": "low", "low": "medium"},
+                            "effort_map": {"xhigh": "low", "low": "medium"},
                         },
                     },
                     "^custom:vendor/.*|other:vendor/model-b": {

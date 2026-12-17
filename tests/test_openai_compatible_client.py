@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
@@ -672,7 +673,7 @@ def test_target_reasoning_effort_precedence_and_non_mutation(
     captured: list[dict[str, Any]] = []
     payload = {
         "model": model,
-        "reasoning": reasoning,
+        "reasoning": deepcopy(reasoning),
         "include": ["reasoning.encrypted_content"],
         "input": [{"role": "user", "content": "Hello"}],
         "stream": True,
@@ -686,12 +687,13 @@ def test_target_reasoning_effort_precedence_and_non_mutation(
     async def scenario() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
             provider = replace(_provider(), reasoning_effort_map=provider_map)
+            mutable_policies = deepcopy(policies)
             client = OpenAICompatibleClient(
-                provider_name, provider, http_client, model_policies=policies
+                provider_name, provider, http_client, model_policies=mutable_policies
             )
-            for policy in policies.values():
+            for policy in mutable_policies.values():
                 policy["reasoning"]["effort_map"]["medium"] = "max"
-            policies.clear()
+            mutable_policies.clear()
             await _collect(client, payload)
 
     asyncio.run(scenario())
@@ -893,7 +895,7 @@ def test_target_reasoning_summary_policy_preserves_other_fields_and_does_not_mut
         "stream": True,
     }
     if has_reasoning_key:
-        payload["reasoning"] = payload_reasoning
+        payload["reasoning"] = deepcopy(payload_reasoning)
     original_payload = json.loads(json.dumps(payload))
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -902,13 +904,14 @@ def test_target_reasoning_summary_policy_preserves_other_fields_and_does_not_mut
 
     async def scenario() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            mutable_policies = deepcopy(policies)
             client = OpenAICompatibleClient(
-                provider_name, _provider(), http_client, model_policies=policies
+                provider_name, _provider(), http_client, model_policies=mutable_policies
             )
-            for policy in policies.values():
+            for policy in mutable_policies.values():
                 if "reasoning" in policy:
                     policy["reasoning"].clear()
-            policies.clear()
+            mutable_policies.clear()
             await _collect(client, payload)
 
     asyncio.run(scenario())

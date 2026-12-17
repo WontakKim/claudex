@@ -2459,10 +2459,28 @@ def test_codex_route_answers_compiler_limit_patterns_with_a_controlled_400(
 
 
 def test_context_window_override_is_scoped_to_provider() -> None:
-    custom_stub = StubOpenAICompatibleClient()
+    class OverflowClient(StubOpenAICompatibleClient):
+        async def context_window(self, model: str) -> int:
+            self.context_window_calls.append(model)
+            return 128000
+
+        async def stream_responses(
+            self, payload: dict[str, Any], session_id: str
+        ) -> AsyncIterator[dict[str, Any]]:
+            raise OpenAICompatibleUpstreamError(
+                400,
+                _overflow_error_body("Your input exceeds the context window of this model."),
+                "wrtn",
+            )
+            yield  # Makes this an async generator like the real client.
+
+    custom_stub = OverflowClient()
     config = GatewayConfig(
         model_map={"opus": "wrtn:gpt-5.5"},
-        model_policies={"codex:gpt-5.5": {"context_window": 872000}},
+        model_policies={
+            "codex:gpt-5.5": {"context_window": 872000},
+            "wrtn:gpt-5.5": {"reasoning": {"summary": False}},
+        },
         custom_providers={"wrtn": _custom_provider()},
     )
     client, _ = _gateway(
@@ -2473,8 +2491,12 @@ def test_context_window_override_is_scoped_to_provider() -> None:
 
     response = client.post("/v1/messages", json=_message_body("claude-opus-4-6"))
 
-    assert response.status_code == 503
+    assert response.status_code == 400
     assert custom_stub.context_window_calls == ["gpt-5.5"]
+    message = response.json()["error"]["message"]
+    match = _CLIENT_OVERFLOW_NUMBERS_RE.search(message)
+    assert match is not None, f"Missing token counts in overflow message: {message}"
+    assert int(match.group(2)) == 128000
 
 
 def _custom_function_call_events(

@@ -1821,12 +1821,23 @@ def test_model_policies_require_string_keys(tmp_path: Path) -> None:
         )
 
 
-def test_model_policies_reject_duplicate_canonical_targets(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ({"context_window": 128000}, {"context_window": 64000}),
+        ({"reasoning": {"summary": False}}, {"reasoning": {"summary": False}}),
+        (
+            {"reasoning": {"effort_map": {"medium": "low"}}},
+            {"reasoning": {"effort_map": {"medium": "low"}}},
+        ),
+        ({"reasoning": {"summary": True}}, {"reasoning": {"effort_map": {}}}),
+    ],
+)
+def test_model_policies_reject_duplicate_canonical_targets(
+    tmp_path: Path, first: dict[str, object], second: dict[str, object]
+) -> None:
     settings_file = tmp_path / "settings.json"
-    policies = {
-        "custom:model-a": {"context_window": 128000},
-        " custom : model-a ": {"context_window": 64000},
-    }
+    policies = {"custom:model-a": first, " custom : model-a ": second}
     settings_file.write_text(json.dumps({
         "custom_providers": _custom_providers_fixture(), "model_policies": policies
     }))
@@ -1878,17 +1889,23 @@ def test_model_policies_allow_reasoning_alongside_exact_window(tmp_path: Path) -
 @pytest.mark.parametrize(
     "target",
     [
-        "model-a", "custom:", "custom:   ", "unknown:model-a", "codex:sample",
-        "kimi:sample", "grok:sample", "claude:sample", "anthropic:sample", "anthro:sample",
+        "unknown:model-a", "codex:sample", "kimi:sample", "grok:sample",
+        "claude:sample", "anthropic:sample", "anthro:sample",
+        "^unknown:model-a", "^codex:sample-.*", "^anthro:model-.*",
+        "^.*:model-a", "^(custom|other):model-a", "^custom?:model-a",
     ],
 )
+@pytest.mark.parametrize(
+    "reasoning", [{"effort_map": {"medium": "low"}}, {"summary": False}],
+    ids=["effort-only", "summary-only"],
+)
 def test_model_policies_restrict_reasoning_to_custom_responses(
-    tmp_path: Path, target: str
+    tmp_path: Path, target: str, reasoning: dict[str, object]
 ) -> None:
     settings_file = tmp_path / "settings.json"
     settings_file.write_text(json.dumps({
         "custom_providers": _custom_providers_fixture(),
-        "model_policies": {target: {"reasoning": {"effort_map": {"medium": "low"}}}},
+        "model_policies": {target: {"reasoning": reasoning}},
     }))
     with pytest.raises(ConfigError, match="model_policies"):
         GatewayConfig.load(settings_file)
@@ -1967,19 +1984,18 @@ def test_model_policies_require_boolean_summary(
 
 
 @pytest.mark.parametrize(
-    "pattern",
+    "selector",
     [
+        "model-a", "custom:", "custom:   ",
         "^", "^custom", "^custom:", "^custom:   ", "^:model-a", "^ custom:model-a",
-        "^.*:model-a", "^(custom|other):model-a", "^custom?:model-a", "^unknown:model-a",
-        "^codex:sample-.*", "^anthro:model-.*",
     ],
 )
-def test_model_policies_require_literal_responses_provider_and_pattern(
-    monkeypatch: pytest.MonkeyPatch, pattern: str
+def test_model_policies_reject_malformed_selectors(
+    monkeypatch: pytest.MonkeyPatch, selector: str
 ) -> None:
     monkeypatch.setenv("CLAUDEX_CUSTOM_PROVIDERS", json.dumps(_custom_providers_fixture()))
     monkeypatch.setenv(
-        "CLAUDEX_MODEL_POLICIES", json.dumps({pattern: {"reasoning": {"summary": False}}})
+        "CLAUDEX_MODEL_POLICIES", json.dumps({selector: {"reasoning": {"summary": False}}})
     )
     with pytest.raises(ConfigError, match="CLAUDEX_MODEL_POLICIES"):
         GatewayConfig.from_env()
