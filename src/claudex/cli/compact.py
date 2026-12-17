@@ -16,8 +16,7 @@ from claudex.config import (
 _ADMIN_COMPACTION_PATH = "/admin/settings/compaction"
 _COMPACT_USAGE = "usage: claudex-gateway compact [set <provider>:<id>|off]"
 
-# The pinned seven-key last_reroute record (see server's
-# _assign_compaction_reroute) and its detail grammar/outcome constraints.
+# The admin API requires exactly these fields for a non-null last_reroute.
 _REROUTE_RECORD_KEYS = frozenset(
     {
         "outcome",
@@ -244,9 +243,8 @@ def _compact_apply(value: str | None) -> int:
 
 
 def _compact_main(arguments: list[str]) -> int:
-    # Argument validation happens before any config load, daemon-record
-    # read, network request, or settings-file read: an invalid `compact set`
-    # argument must fail on syntax alone, with no other side effect.
+    # Reject malformed targets without I/O. Provider membership requires
+    # the configuration loaded by _compact_apply.
     if not arguments:
         return _compact_show()
     if arguments == ["off"]:

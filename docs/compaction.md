@@ -2,16 +2,19 @@
 
 ## Compact command
 
-Manage the opt-in compaction reroute (see [Compaction
-reroute](#compaction-reroute) below) from the command line:
+Run `uv run claudex-gateway compact` to see the current target and the last
+reroute. Before enabling [rerouting](#compaction-reroute), choose a destination
+that can receive the conversation and check its credentials and billing.
+Use **one** of these examples with a model your account can access:
 
 ```sh
-uv run claudex-gateway compact                       # show current state
-uv run claudex-gateway compact set claude:<model-id>  # native Claude destination
-uv run claudex-gateway compact set codex:<model-id>   # built-in provider destination
-uv run claudex-gateway compact set messages-local:large-model  # registered custom destination
-uv run claudex-gateway compact off                    # disable
+uv run claudex-gateway compact set claude:claude-opus-5
+uv run claudex-gateway compact set codex:gpt-5.6-sol
+# Requires a registered messages-local provider:
+uv run claudex-gateway compact set messages-local:large-model
 ```
+
+Run `uv run claudex-gateway compact off` to disable rerouting.
 
 When a compatible daemon is identified, the command uses its authenticated
 `GET`/`PUT /admin/settings/compaction` API, so successful changes take effect
@@ -19,10 +22,10 @@ immediately with no restart. Any failure from an identified daemon other than
 `404` or `405` — including an environment-lock `409`, a malformed response, or
 a transport failure — exits non-zero without a local settings-file fallback.
 
-With no listener, a confirmed foreign process, or an older daemon returning
-`404` or `405`, `compact` shows the locally resolved setting. `set` and `off`
-write `settings.json` for the next startup and warn if the running daemon is
-too old to apply the change. These writes do not change
+With no listener, a confirmed foreign process, or a daemon returning `404`
+or `405`, `compact` shows the locally resolved setting. `set` and `off`
+write `settings.json` for the next startup and warn if the running daemon
+lacks the compaction API. These writes do not change
 `CLAUDEX_COMPACTION_MODEL`: when set, it overrides the file both for local
 reads and at startup, even if empty (disabled). Unset it before starting the
 gateway to use the saved setting. If reachability is ambiguous, `compact`
@@ -76,9 +79,10 @@ does not validate upstream credentials: a dummy Bearer can still trigger an
 Anthropic attempt, with a non-2xx response recorded as `fallback_mapped`.
 
 Built-in and custom destinations instead use their existing provider
-configuration and authentication, without requiring client Anthropic credentials. Caller
-credentials are not forwarded to these providers. If a custom provider is
-configured without an API key, the custom attempt is unauthenticated.
+configuration and authentication. They do not forward the client's
+`Authorization` or `x-api-key` headers. Kimi and custom Messages routes can
+forward other headers, so do not put secrets in cookies or custom headers.
+A custom provider without an API key adds no authorization header.
 
 Connection failures and rejected HTTP statuses fall back to the original
 mapped backend. Direct Claude and custom Messages streams commit on HTTP 2xx,
@@ -106,11 +110,11 @@ For requests with tools, the size estimate includes active tool schemas in the
 translated prompt. A custom Responses destination uses its own
 [reasoning policy](custom-providers.md#target-scoped-reasoning-policies).
 
-The literals used to detect a compaction request are a versioned contract
-with Claude Code `2.1.223` — re-verified against the client binary before
-ever being changed, never guessed. Detection also accepts the compaction
-instruction when it follows exact `Tool loaded.` note blocks, as observed
-in Claude Code `2.1.286` requests.
+Detection examines the last non-system message. It must be a user message
+whose text starts with `CRITICAL: Respond with TEXT ONLY` and contains
+`Your task is to create a detailed summary`. The detector ignores non-text
+blocks and accepts standalone `Tool loaded.` text blocks before the instruction,
+with or without a trailing newline. Other leading text prevents a match.
 
 Use the gateway's own host for these admin requests. If `CLAUDEX_LOCAL_TOKEN`
 is configured, add `-H 'Authorization: Bearer <local-token>'` to each `curl`
@@ -144,15 +148,15 @@ A successful API save persists the target before making it effective for the
 next request; in-flight requests keep their original target. A server-rejected
 change leaves the active target unchanged. A network error or lost response
 leaves the outcome uncertain: read `GET /admin/settings/compaction` or use the
-read-only `compact` command before retrying. The response remains
+read-only `compact` command before retrying. The API returns
 `{"model": ..., "env_locked": ..., "last_reroute": ...}`. The dashboard does not
 show reroute diagnostics; use the API or `compact` command. A non-null
-`last_reroute` retains its seven fields: `outcome`, `timestamp`, `target_model`,
+`last_reroute` has seven fields: `outcome`, `timestamp`, `target_model`,
 `mapped_model`, `estimated_prompt_tokens`, `context_window`, and `detail`.
 `target_model` is a bare model ID for native Claude and a provider-qualified ID
 for non-Claude destinations.
 
-### Correcting invalid legacy targets
+### Correcting invalid targets
 
 A value such as `claude:wrtn:model` is invalid; it is **not** automatically
 reinterpreted as a custom destination. Edit the stored `compaction.model` in

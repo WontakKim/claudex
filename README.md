@@ -41,9 +41,11 @@ CLAUDEX_MODEL_MAP='{"opus":"codex:gpt-5.6-sol","haiku":"codex:gpt-5.6-luna"}' \
 uv run claudex-gateway
 ```
 
-Point Claude Code at the gateway. `ENABLE_TOOL_SEARCH=true` keeps Claude Code's
-MCP tool search on, which it otherwise disables for a non-Anthropic base URL
-(see [MCP tool search and context usage](docs/providers.md#mcp-tool-search-and-context-usage)):
+For the default local setup, point Claude Code at the gateway. If you set
+`CLAUDEX_LOCAL_TOKEN`, first read [how to connect with a local token](docs/getting-started.md#connect-claude-code):
+default passthrough forwards the bearer token to Anthropic.
+`ENABLE_TOOL_SEARCH=true` keeps [MCP tool search](docs/providers.md#mcp-tool-search-and-context-usage)
+on for a non-Anthropic base URL:
 
 ```sh
 ENABLE_TOOL_SEARCH=true ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude

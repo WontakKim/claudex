@@ -56,8 +56,8 @@ CLAUDEX_MODEL_MAP='{"fable":"grok:grok-4.5","opus":"kimi:k3","sonnet":"codex:gpt
 
 Keys match the requested model name exactly first, then as case-sensitive
 substrings, where the longest matching key wins (`claude-haiku` beats a
-catch-all `claude`). A request with no match is relayed to Anthropic,
-preserving native request content. Values with an unknown
+catch-all `claude`). A request with no match uses [Anthropic passthrough](#mixing-claude-and-codex-models),
+including any account routing and server-tool history repair. Values with an unknown
 provider prefix, no prefix, or an empty model after the prefix are rejected at
 startup and by the mapping API, so a typo like `"kim:k2.5"` fails loudly instead
 of surfacing as a baffling upstream error.
@@ -190,7 +190,7 @@ duplicate blocks.
 Responses results do not contain Anthropic's native `encrypted_content`. Before
 replaying that history, the gateway converts the synthetic
 call and result blocks to text, preserving their search input, result titles,
-URLs, and other result data. This also repairs older histories whose server-tool
+URLs, and other result data. It also converts blocks to text when their server-tool
 IDs lack the required `srvtoolu_` prefix or contain invalid characters. Native-ID
 search results missing `encrypted_content` are converted together with their
 matching calls.

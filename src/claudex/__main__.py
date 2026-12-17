@@ -14,25 +14,23 @@ def main() -> None:
         daemon._stop_background()
         return
 
-    # Account management only touches ~/.claudex account files, so it must
-    # work even when the current gateway configuration is broken.
+    # Registry commands work without gateway settings. Only `account use`
+    # loads them to resolve the active daemon and the serving account.
     if arguments and arguments[0] == "account":
         result = accounts._account_main(arguments[1:])
         if result != 0:
             raise SystemExit(result)
         return
 
-    # compact validates its own argument (compact set claude:<id>) before
-    # touching configuration, a daemon record, the network, or the settings
-    # file, so it is dispatched ahead of the ordinary _load_config() below.
+    # `compact set` checks syntax before reading settings and provider
+    # registration before contacting the daemon.
     if arguments and arguments[0] == "compact":
         result = compact._compact_main(arguments[1:])
         if result != 0:
             raise SystemExit(result)
         return
 
-    # gptpro commands only touch their browser profile and session file, so they
-    # must remain available when the gateway configuration is broken.
+    # GPT Pro CLI commands run independently of gateway settings.
     if arguments and arguments[0] == "gptpro":
         result = gptpro._gptpro_main(arguments[1:])
         if result != 0:

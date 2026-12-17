@@ -51,9 +51,8 @@ Starting in the background is idempotent: when the port already answers with
 the same gateway version, the command reports the running instance and exits.
 That instance keeps its configuration, so stop and start it to apply edited
 settings or environment variables (see [Configuration](configuration.md)).
-A different-version daemon left running across a package update is stopped
-and replaced automatically when its identity can be verified (any 0.4.0+
-daemon). The background launcher first allows 10 seconds for graceful
+If the daemon reports a different version, the launcher replaces it only
+when it can verify the daemon's identity. It allows 10 seconds for graceful
 shutdown. Only this automatic version replacement escalates to forced
 termination where supported if the verified daemon is still running; it waits
 up to another 10 seconds to confirm exit before starting and checking the
@@ -69,28 +68,30 @@ Both `stop` and automatic replacement verify the daemon's identity before
 shutdown. The host and port in `~/.claudex/gateway.pid` tell the launcher
 where to send `GET /api/hello` (via loopback for a wildcard bind address).
 The `pid` and per-start `nonce` in the response must match the record. A PID
-alone is not enough because the operating system can reuse it. The launcher
-refuses to terminate a process if the record is corrupt, contains only a PID
-(pre-0.4), or cannot be matched to a running gateway. When upgrading from
-0.3.x, stop the old gateway manually.
+alone is not enough because the operating system can reuse it. If the record
+is corrupt, contains only a PID, or cannot be matched to a running gateway,
+the launcher refuses to terminate the process. Verify the running instance
+independently before stopping it manually.
 
 ### From the macOS release
 
 The `claudex-gateway-<version>-darwin-arm64.tar.gz` release asset runs only on
 macOS arm64 and needs neither uv nor a system Python. From the extracted
 directory, `./bin/claudex-gateway` accepts the same commands as
-`uv run claudex-gateway`, and `./bin/claudex` starts the gateway if needed and
-then launches Claude Code through it:
+`uv run claudex-gateway`. The `./bin/claudex` launcher starts the gateway if
+needed and launches Claude Code through it. Before running the launcher:
+
+- If the address differs from `127.0.0.1:8787`, export `CLAUDEX_HOST` and
+  `CLAUDEX_PORT`. The launcher builds the URL from its environment, not
+  `settings.json`.
+- If you require a local token, review [Connect Claude Code](#connect-claude-code)
+  first. The launcher sets `ENABLE_TOOL_SEARCH=true` unless already set, but
+  does not set `ANTHROPIC_AUTH_TOKEN`.
 
 ```sh
 ./bin/claudex            # extra arguments are passed to claude
 ./bin/claudex settings   # open the dashboard instead
 ```
-
-The launcher sets `ENABLE_TOOL_SEARCH=true` unless the variable is already set.
-It builds the gateway URL from `CLAUDEX_HOST` and `CLAUDEX_PORT` in its own
-environment, defaulting to `127.0.0.1:8787`; a host or port set only in
-`settings.json` is not seen by the launcher, so export the same values.
 
 ### Check it is running
 
@@ -113,8 +114,24 @@ response is unchanged.
 
 ## Connect Claude Code
 
+The commands below assume the default address. Without `CLAUDEX_LOCAL_TOKEN`,
+start a logged-in Claude Code client with:
+
 ```sh
 ENABLE_TOOL_SEARCH=true ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude
+```
+
+If the gateway requires `CLAUDEX_LOCAL_TOKEN`, both message and token-count
+requests need that bearer token, even when `/health` succeeds without it.
+**Default passthrough forwards the bearer token to Anthropic.** To keep it
+local, configure [managed passthrough](model-mapping.md#mixing-claude-and-codex-models)
+first. Mapping specific models does not protect unmatched requests.
+With managed passthrough configured and the same nonempty token available in
+the client shell, use:
+
+```sh
+ANTHROPIC_AUTH_TOKEN="${CLAUDEX_LOCAL_TOKEN:?Set the gateway token in this shell}" \
+  ENABLE_TOOL_SEARCH=true ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude
 ```
 
 Claude Code disables MCP tool search for a non-Anthropic base URL unless

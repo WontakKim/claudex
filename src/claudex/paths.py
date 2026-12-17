@@ -19,9 +19,8 @@ def settings_file() -> Path:
 
 
 def daemon_record_file() -> Path:
-    # The historical gateway.pid path now holds a JSON identity record
-    # (pid/host/port/nonce); the name is kept so pre-0.4 installs are
-    # detected as legacy records instead of being silently ignored.
+    # Despite the filename, the daemon identity includes host, port and nonce.
+    # A PID alone cannot distinguish the gateway from a process reusing its PID.
     return runtime_dir() / "gateway.pid"
 
 

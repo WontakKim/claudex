@@ -55,12 +55,7 @@ def _get_route_backend(request: Request, provider: str) -> RouteBackend:
 
 
 def _route_for_request(config: GatewayConfig, parsed: Any) -> RouteTarget | None:
-    """Return the mapped route, or None for verbatim Anthropic passthrough.
-
-    Only requests whose model has a model_map entry are handed to a backend;
-    everything else — unmapped models and unparseable bodies alike — passes
-    through so the gateway stays transparent for plain Anthropic traffic.
-    """
+    """Unmapped models and unparseable bodies both use Anthropic passthrough."""
     if not isinstance(parsed, dict):
         return None
     model = parsed.get("model")
@@ -70,20 +65,12 @@ def _route_for_request(config: GatewayConfig, parsed: Any) -> RouteTarget | None
 async def _passthrough_to_anthropic(
     request: Request, raw_body: bytes, parsed_body: Any
 ) -> JSONResponse | StreamingResponse:
-    """Forward the request to the real Anthropic API and relay the response verbatim.
+    """Repair incompatible server-tool history before selecting credentials.
 
-    With no claude_account.id configured, the client's own credentials and
-    beta headers are forwarded untouched, so passthrough traffic behaves
-    exactly as if Claude Code talked to Anthropic directly. With one
-    configured, the request is served with the registered account instead —
-    and when claude_account.routing selects the "fallback" mode, with the
-    whole pool, serving account first (see `_passthrough_with_claude_pool`).
-    The "balanced" mode is checked first, ahead of the claude_account.id
-    gate: it spreads sessions across the whole registered pool by weighted
-    HRW and never falls through to single-account or fallback routing. It
-    dispatches only through an active `ClaudeBalancedRuntime`, otherwise it
-    returns the reserved fail-closed 503. Incompatible server-tool history is
-    replayed as text; requests without such history keep their original bytes.
+    Balanced routing uses the pool regardless of the serving pin. In other
+    modes a pin selects managed credentials, with pool failover in fallback
+    mode. Without a pin those modes forward the client's credentials, even
+    when the bearer token authenticates the client to the gateway itself.
     """
     normalized_body = normalize_server_tool_history(parsed_body)
     if normalized_body is not parsed_body:
