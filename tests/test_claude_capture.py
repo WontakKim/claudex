@@ -1317,16 +1317,20 @@ def test_signals_inside_the_scope_record_and_never_raise() -> None:
     # at ANY instruction boundary inside the scope — spawn publication,
     # teardown entry, cleanup entry — sets the flag and never raises into
     # the flow.
-    scope = claude_capture._CancellationScope()
-    with scope:
-        for signal_number in claude_capture._CANCEL_SIGNALS:
-            scope.deferred = False
-            os.kill(os.getpid(), signal_number)
-            deadline = time.monotonic() + 2.0
-            while not scope.deferred and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert scope.deferred is True  # recorded, and no exception reached us
-    assert scope._previous == {}  # handlers restored on exit
+    handlers = {number: signal.getsignal(number) for number in claude_capture._CANCEL_SIGNALS}
+    try:
+        with claude_capture._CancellationScope() as scope:
+            for signal_number in handlers:
+                scope.deferred = False
+                os.kill(os.getpid(), signal_number)
+                deadline = time.monotonic() + 2.0
+                while not scope.deferred and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert scope.deferred is True
+        assert {number: signal.getsignal(number) for number in handlers} == handlers
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
 
 
 def test_teardown_kills_descendant_when_leader_already_exited(

@@ -54,7 +54,7 @@ class GatewayConfig:
     custom_providers: dict[str, _CustomProvider] = field(default_factory=dict)
     # When set, overrides the reasoning effort derived from the Claude request.
     reasoning_effort_override: str | None = None
-    # When set to "fast", opts supported Codex models into the Fast tier.
+    # The selected tier applies only to models whose catalog advertises it.
     codex_service_tier: str | None = None
     # Maximum number of concurrent ask tabs in the GPT Pro MCP runtime.
     gptpro_max_concurrent_asks: int = DEFAULT_GPTPRO_MAX_CONCURRENT_ASKS

@@ -485,11 +485,9 @@ def _cooling_down_until_millis(tracker: AccountCooldownTracker, account_id: str)
 async def _handle_admin_claude_accounts_usage(request: Request) -> JSONResponse:
     """Per-account usage.
 
-    Fallback/disabled mode (and balanced published but not yet/no-longer
-    active) is served exactly as before, through the TTL cache's fetch path
-    — unchanged envelope, TTL/backoff/global-cooldown semantics, no
-    force-refresh; needs-reauth rows get a synthesized "unavailable" without
-    touching the network.
+    Outside active balanced routing, the cache fetches on demand subject to
+    its TTL, failure backoff and shared cooldown. Accounts needing a new
+    login get an "unavailable" result without a network request.
 
     Active balanced mode is cache-only: it never calls `cache.get` or the
     upstream, instead reading `peek_with_metadata` and reporting each window's
@@ -611,7 +609,7 @@ async def _handle_admin_claude_login_post(request: Request) -> JSONResponse:
 
     The slot check and assignment have no await between them, so two
     concurrent POSTs cannot both create a session. The cross-process capture
-    lock additionally excludes a CLI `account add` running on this machine.
+    lock also excludes interactive `account add` in the same runtime directory.
     """
     denied = _admin_guard(request) or _require_json_content_type(request)
     if denied is not None:

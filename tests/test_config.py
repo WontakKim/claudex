@@ -257,7 +257,7 @@ class TestSettingsFile:
             "codex": {"service_tier": "fast"}
         }
 
-    def test_update_migrates_legacy_dotted_keys_and_preserves_other_keys(
+    def test_update_groups_dotted_keys_and_preserves_other_keys(
         self, tmp_path: Path
     ) -> None:
         settings_file = self._write(
@@ -1005,10 +1005,10 @@ class TestCustomProviders:
         )
 
     @pytest.mark.parametrize("overlap_field", ["name", "base_url"])
-    def test_openai_compatible_public_field_overlap_parsing_is_unchanged(
+    def test_openai_compatible_config_accepts_public_field_overlap_at_load(
         self, tmp_path: Path, overlap_field: str
     ) -> None:
-        api_key = "legacy-overlap-key"
+        api_key = "test-overlap-key"
         name = "responses-api"
         base_url = "https://responses.example/api/v1"
         if overlap_field == "name":
@@ -1022,7 +1022,7 @@ class TestCustomProviders:
         config = GatewayConfig.load(self._write(tmp_path, payload))
 
         if name not in config.custom_providers:
-            pytest.fail("legacy OpenAI-compatible configuration was rejected")
+            pytest.fail("missing OpenAI-compatible provider after loading settings")
 
     @pytest.mark.parametrize(
         ("base_url", "found"),
@@ -1083,7 +1083,7 @@ class TestCustomProviders:
 
         assert provider.base_url == "https://messages.example/api/v1"
 
-    def test_openai_compatible_base_url_suffix_behavior_is_unchanged(
+    def test_openai_compatible_base_url_preserves_query_and_fragment(
         self, tmp_path: Path
     ) -> None:
         base_url = "https://model.example/api/v1?tenant=one#deployment"

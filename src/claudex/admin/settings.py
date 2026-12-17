@@ -357,9 +357,8 @@ async def _handle_admin_compaction_put(request: Request) -> JSONResponse:
                 status_code=400,
             )
 
-    # An environment variable outranks settings.json at every boot (even set
-    # to an empty string), so a persisted change would silently vanish on
-    # restart — refuse before the lock or any file/config read.
+    # Even an empty environment override takes precedence at startup.
+    # Reject valid writes before taking the lock or touching the settings file.
     env_name = SETTINGS_KEYS["compaction.model"]
     if os.environ.get(env_name) is not None:
         return JSONResponse(
@@ -685,13 +684,10 @@ async def _handle_admin_claude_serving_put(request: Request) -> JSONResponse:
         return denied
 
     async with request.app.state.admin_lock:
-        # Selecting an unregistered account would turn every passthrough
-        # request into a 503, so refuse it here where the mistake is cheap.
-        # The membership check runs under the same lock that serializes the
-        # accounts/{id} DELETE, so pinning and removal are linearizable
-        # within this daemon (a concurrent CLI `account remove` can still
-        # race from another process; the serve path re-resolves per request
-        # and degrades to a loud 503 by design).
+        # The lock serializes pinning with account removal in this daemon,
+        # but a separate CLI process can remove the account at any time.
+        # A stale pin causes 503s with routing disabled. Fallback can use
+        # other ready accounts, and balanced routing ignores the pin.
         try:
             records = load_registry()
         except AccountRegistryError as exc:

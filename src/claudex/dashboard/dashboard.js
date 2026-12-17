@@ -1658,11 +1658,9 @@ document.querySelectorAll("#tab-settings .rail-item").forEach(function(a){
   });
 });
 /* --- Claude accounts (Settings > Claude Accounts) -------------------------
-   The registry GET paints rows immediately; per-account usage and the local
-   login summary fill in asynchronously. Rows expand independently — opening
-   one never closes another — and
-   the open set survives re-renders. No interval polling: fetch on entry,
-   the hero's Refresh button, and after a login succeeds. */
+   Rows and the local login render together before usage loads. Each row's
+   expansion state survives refreshes independently. The local login's
+   Refresh button fetches only its usage, not the account registry. */
 var ACCT_ENV="CLAUDEX_CLAUDE_ACCOUNT_ID";
 var ACCT={rows:[],serving:null,local:null,localLoaded:false,locked:false,usage:{},open:{},removeArmed:{},resetPending:{},localUsage:null,routing:{},usageFreshness:null};
 function attr(s){return esc(s).replace(/"/g,"&quot;")}
@@ -2370,8 +2368,7 @@ function runConnTest(){
 }
 document.getElementById("ct-btn").addEventListener("click",runConnTest);
 document.getElementById("ct-in").addEventListener("keydown",function(ev){if(ev.key==="Enter")runConnTest()});
-/* Unrecognized or missing prefixes fall back to the Codex icon, matching
-   providerIcon's own default. */
+/* The connection field shows the Codex icon until it recognizes a provider prefix. */
 document.getElementById("ct-in").addEventListener("input",function(){
   var m=new RegExp("^\\s*("+ROUTE_PROVIDERS.join("|")+"):").exec(this.value);
   document.getElementById("ct-in-icon").innerHTML=providerIcon(m?m[1]:"codex",14);
@@ -2430,11 +2427,8 @@ function fmtReset(epochSec){
     :diffMin+"m";
   return "Resets "+abs+" (in "+rel+")";
 }
-/* colorPct (accounts screens only) mirrors the bar's state color onto the
-   % readout; the Status cards keep their original neutral readout. meta is
-   this window's pool/usage observation metadata ({age_seconds, source,
-   state}, balanced mode only) — absent everywhere else, so the reset line
-   renders exactly as before when it is undefined. */
+/* Only account rows color the percentage by usage. Balanced pool observations
+   may include per-window metadata (age_seconds, source, state). */
 function usageWindowHtml(label,win,colorPct,meta){
   var pct=Math.round(win.used_percent*10)/10;
   var cls=pct>=90?"err":pct>=70?"warn":"";
@@ -2456,16 +2450,9 @@ function resetCreditHtml(provider,data){
         '<span class="hint">Resets rate-limit windows immediately</span>'
       :'<span class="hint">No reset credits available</span>')+"</div>";
 }
-/* One bar per line, not one per value: the loading card reads as a few calm
-   rows instead of a mosaic. Each bar still carries the widest text of the
-   line it stands in for, so that line keeps its exact height — and where a
-   non-text element sets the height (the reset-credit button, the plan pill)
-   the bar is that element, so the swap stays exact there too.
-
-   Same rows as a loaded body: every provider reports a session and a weekly
-   window, Claude adds a third only on plans that expose a Fable quota. */
-/* Latin only: Korean inside the mono pill falls back to a taller font and
-   makes the placeholder a pixel taller than the plan it stands in for. */
+/* Two placeholder rows reserve space during loading, not a guarantee that
+   the provider reports either window. The plan placeholder uses Latin text
+   to avoid changing the line height through font fallback. */
 var PLAN_SKELETON='<b class="sk">STANDARD</b>';
 function usageSkeletonHtml(provider){
   var row='<div class="uwin"><div class="uwin-h"><span class="sk">Session window</span></div>'+
@@ -2704,8 +2691,7 @@ function boot(){
       showToast('<span class="chip chip-err">ERROR</span><span class="lat">'+mapping.status+
         '</span><br>GET /admin/settings/mapping<br><span class="dim">'+esc(errDetail(mapping.body))+"</span>",true);
     }
-    // Catalogs feed model suggestions and compaction choices. Kimi/Grok failures are optional;
-    // a Codex failure means its local version probe or live catalog failed.
+    // Codex catalog errors include authentication and version-probe failures.
     if(codexCatalog.ok)CATALOG.codex=catalogIds(codexCatalog.body);
     else showToast('<span class="chip chip-err">ERROR</span><span class="lat">'+codexCatalog.status+
       '</span><br>GET /admin/providers/codex/models<br><span class="dim">'+esc(errDetail(codexCatalog.body))+"</span>",true);

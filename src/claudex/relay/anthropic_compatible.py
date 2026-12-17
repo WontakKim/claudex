@@ -40,7 +40,7 @@ _STATIC_SKIP_REQUEST_HEADERS = (
 
 
 def _anthropic_compatible_request_headers(request: Request) -> dict[str, str]:
-    """Keep safe Anthropic headers while removing credentials and connection state."""
+    """Strip Authorization, X-API-Key and transport headers, not arbitrary secrets."""
     raw_headers = [
         (key.decode("latin-1").lower(), value.decode("latin-1"))
         for key, value in request.headers.raw

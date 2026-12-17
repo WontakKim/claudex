@@ -304,11 +304,10 @@ async def _handle_health(request: Request) -> JSONResponse:
 
 
 def _admin_guard(request: Request) -> JSONResponse | None:
-    """Reject admin requests that could originate from another origin.
+    """Require the configured bearer token, if any, and an allowed Host.
 
-    Browsers can fire requests at localhost from any web page (drive-by
-    requests, DNS rebinding), so beyond the optional bearer token the admin
-    surface only answers when the Host header names the gateway itself.
+    The Host allowlist guards against DNS rebinding. It does not check the
+    browser's Origin header.
     """
     denied = server_support._require_local_token(request)
     if denied is not None:

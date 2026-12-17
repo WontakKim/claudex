@@ -90,7 +90,7 @@ def load_auth_cookie_expiry(path: Path) -> float | None:
 
 
 def is_expired(expires: float | None, now: float) -> bool:
-    """Return whether a persistent cookie expired under the plugin rule."""
+    """Missing and nonpositive timestamps indicate no fixed expiry."""
     return expires is not None and expires > 0 and expires < now
 
 

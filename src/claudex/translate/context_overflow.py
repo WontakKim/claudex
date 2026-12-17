@@ -58,13 +58,10 @@ def is_context_overflow_error(code: Any, message: Any) -> bool:
 
 
 def estimate_overflow_prompt_tokens(claude_request: dict[str, Any]) -> int:
-    """Estimate the actual prompt token count to report for overflow recovery.
+    """Estimate prompt tokens for compaction rerouting and overflow recovery.
 
-    This is the recovery-biased reporting divisor (ceil(chars / 3.2), based on
-    observed code-heavy payloads and deliberately safer than the display-path
-    /4 estimate, though not a mathematical worst-case bound). It exists solely
-    to synthesize a numeric ``prompt is too long`` pair for overflow recovery
-    and is unrelated to the count_tokens display estimate.
+    For code-heavy prompts, ceil(chars / 3.2) is more conservative than the
+    count_tokens display estimate of chars / 4, but is not an upper bound.
     """
     chars = len(json.dumps(claude_request, ensure_ascii=False))
     return (chars * 5 + 15) // 16
@@ -119,10 +116,8 @@ def rewrite_context_overflow_message(
     if candidate_match is None or _has_valid_overflow_pair(candidate_match):
         return candidate
 
-    # The legacy prefix minted an unverified/invalid numeric pair (e.g. the
-    # original message already had one, or contained a phrase-less "X tokens
-    # > Y" sequence). Neutralize so Claude Code's client regex can't misparse
-    # it and instead falls back to its conservative 20%-per-retry trimming.
+    # Even adding the prefix can make invalid counts parseable. Break the
+    # match so Claude Code falls back to trimming 20% per retry.
     neutralized = _neutralize_client_pairs(candidate)
     logger.warning("Neutralized invalid overflow token pair in message: %s", text[:200])
     return neutralized

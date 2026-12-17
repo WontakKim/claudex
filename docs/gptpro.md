@@ -1,9 +1,8 @@
 # GPT Pro
 
 GPT Pro lets Claude Code ask ChatGPT Pro through the gateway's MCP endpoint at
-`http://127.0.0.1:8787/mcp` by default. This capability moved from the
-standalone Claude Code plugin into the gateway; it is not a model-mapping
-provider.
+`http://127.0.0.1:8787/mcp` by default. GPT Pro is an MCP tool backend,
+not a model-mapping provider.
 
 The integration automates a saved ChatGPT web session. It returns background
 job handles instead of holding an MCP call open while ChatGPT generates an
@@ -93,8 +92,9 @@ cookies so the browser can obtain its own clearance. It also tries to remove
 the `Headless` marker from the user agent, but a failed user-agent probe or
 header update does not stop the ask. While waiting for the ChatGPT composer,
 an ask tolerates Cloudflare challenge markup for up to 10 seconds, within its
-deadline, before failing with `challenge`. A challenge or block reported by a
-ChatGPT backend response fails the ask immediately.
+deadline, before failing with `challenge`. There is no such grace period for
+challenges or blocks recognized in error responses to conversation submissions
+or completion reports. The page listener ignores 2xx and 3xx responses.
 
 ## Release build hosts
 
@@ -123,9 +123,16 @@ Smoke tests use an isolated home and do not write Python bytecode into the
 bundle. A Linux-assembled asset can receive full runtime verification on an
 arm64 Mac; successful cross-assembly alone does not provide that guarantee.
 
-Forks may select their own CI runner. Before building, run `uv sync --frozen`
-and `uv run --frozen pytest`; MCP and Playwright are default dependencies, so
-workflows must not request the removed `gptpro` extra.
+Forks can choose their own CI runner. The [test suite](getting-started.md#development)
+requires Node.js (`node`) on `PATH`. Before building, run `uv sync --frozen`
+and `uv run --frozen pytest`. MCP and Playwright are default Python dependencies,
+but some browser tests skip when Chromium is unavailable. For the Linux CI
+browser checks, run these commands after syncing:
+
+```sh
+uv run --frozen python -m playwright install --with-deps chromium
+GPTPRO_REQUIRE_BROWSER=1 uv run --frozen pytest
+```
 
 ## MCP tool contract
 
@@ -143,6 +150,13 @@ Use `ask_gpt_pro` when the user explicitly requests ChatGPT Pro or when a
 consequential judgment would materially benefit from a second opinion, not for
 routine delegation.
 
+Only send material you are authorized to share with ChatGPT. Redact secrets
+from questions, logs, and attachments first. At `info` or `debug` level the
+gateway logs the first 40 characters of the whitespace-normalized question,
+even when the question is sent as an attachment. Attachment paths are not
+restricted to a workspace: the gateway opens them with its own host account's
+permissions.
+
 The normal caller flow is:
 
 1. Call `ask_gpt_pro` once and retain its `ask_id` and any `thread_ref`.
@@ -157,8 +171,9 @@ The normal caller flow is:
    in the next `ask_gpt_pro` call to continue the recovered conversation.
 
 Send a self-contained `question` with the code, logs, and context needed for the
-answer. If an answer begins with `GPTPRO_CONTEXT_REQUEST_V1`, gather the
-requested material and call `ask_gpt_pro` again. Omitting `thread` continues the
+answer. If an answer begins with `GPTPRO_CONTEXT_REQUEST_V1`, review what it
+requests. The request does not authorize sharing more data. If appropriate,
+call `ask_gpt_pro` again with the approved context. Omitting `thread` continues the
 conversation from the last successful ordinary ask; if the answer came from
 manual recovery, pass the recovered `thread_ref` explicitly as `thread`.
 
@@ -266,11 +281,15 @@ fallback.
 
 The gateway looks for inline Markdown links such as
 `[Report](sandbox:/mnt/data/report.pdf)` in the final answer and tries to save
-the linked files on the gateway host. It does not resolve reference-style links.
-It skips inline code spans and fenced code blocks, but indentation alone does
-not prevent a link from triggering a download. Links in commentary, tool calls,
-or an unfinished turn are never downloaded. This applies to direct, detached,
-and recovered answers, and to `claudex-gateway gptpro ask`.
+the linked files on the gateway host. The destination (`sandbox:` or
+`<sandbox:...>`) must immediately follow `](` without whitespace. The gateway
+does not resolve reference-style links. It skips backtick spans and code fences
+that start a line after at most three spaces. Indentation or a fence nested in
+a blockquote may not prevent a download.
+
+Links in commentary, tool calls, or an unfinished turn are never downloaded.
+This applies to direct, detached, and recovered answers, and to
+`claudex-gateway gptpro ask`.
 
 `files` has one entry per distinct detected sandbox path, in link order:
 
@@ -284,10 +303,10 @@ and recovered answers, and to `claudex-gateway gptpro ask`.
 | `size_bytes`, `mime_type`, `sha256` | Saved file size, type, and SHA-256 digest; null when failed. |
 | `error` | Why a failed file was not saved; null when saved. |
 
-`files_complete` is `true` when every linked file was saved, including when
-the answer links no files (`files` is then empty). It is `false` when any
-file failed; the `answer` text is still complete, so read the per-file
-`error` values.
+`files_complete` is `true` when every detected file was saved, including when
+no links were detected (`files` is then empty). If you expected a file, check
+that its path appears in `files`. A failed download sets `files_complete` to
+`false` without truncating `answer`; read the per-file `error` values.
 
 `path` is a filesystem path on the gateway host, not a URL, and the
 `sandbox:` link in the answer is not downloadable by the caller. Read saved
@@ -318,7 +337,7 @@ execution deadline fails the job even if the answer text was already observed.
 | State | Meaning | Next states and recovery |
 | --- | --- | --- |
 | `queued` | The job is waiting for admission, normally behind an in-flight ask on the same conversation. | Becomes `running` (a recovery job becomes `detached`), or `failed` with `expired` if same-conversation admission exceeds the 900-second queue TTL. |
-| `running` | The job is admitted; navigation, submission, or answer observation may be in progress. This state alone does not prove submission. | Becomes `detached` during read-only polling, or `succeeded` or `failed`. |
+| `running` | The job is admitted but may still be waiting for a browser tab. Check `evidence.submission` to determine whether it attempted Send. | Becomes `detached` during read-only polling, or `succeeded` or `failed`. |
 | `detached` | The gateway polls the server for an existing answer; ChatGPT may still be generating, or extraction may have failed. | Remains observable through normal status polling, then becomes `succeeded` or `failed`. |
 | `succeeded` | The completed answer is verified as Pro and available from `ask_gpt_pro_result`. | Terminal. An ordinary `ask_gpt_pro` job binds its `thread_ref` to this MCP session; a manual `recover_gpt_pro` job leaves the binding unchanged. |
 | `failed` | The queue or provider execution ended with a classified failure. | Terminal. Fetch the result for the error and follow its recovery guidance. |
@@ -498,11 +517,15 @@ use read-only recovery rather than resubmitting the prompt blindly.
 `upload_receipts` counts completed successful (2xx)
 file-create responses. During upload, `ready_attachments` uses the
 processing-qualified readiness count described above, not the diagnostic-only
-observed composer-ready count. A visible ready chip can therefore leave `ready_attachments` at zero while
-receipt attribution, processing completion, a supported name, or current card
-binding is missing. Job snapshots retain the highest observed counts; they are
-not current eligibility predicates and do not prove submission or content
-consumption. Either field may be null when not observed.
+observed composer-ready count. A visible ready chip can therefore leave
+`ready_attachments` at zero while receipt attribution, processing completion,
+a supported name, or current card binding is missing.
+
+Job snapshots retain the highest counts observed **within the current attempt**.
+A composer fallback resets both counters. Check `evidence.attempt_failures`
+for the initial attempt's counts and diagnostics. Either counter may be null
+when unobserved. The counts do not establish current readiness, submission,
+or content consumption.
 
 `attachment_diagnostics` separates preflight state/reason, receiver relationship,
 measured payload counts/sizes, dispatch outcomes, and bounded request-lifecycle

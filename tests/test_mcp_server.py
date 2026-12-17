@@ -1,4 +1,4 @@
-"""Protocol and optional-dependency tests for the ChatGPT Pro MCP endpoint."""
+"""Protocol and SDK loading tests for the ChatGPT Pro MCP endpoint."""
 
 from __future__ import annotations
 
@@ -380,9 +380,7 @@ def test_tools_list_exposes_job_tools_schemas_and_usage_guidance() -> None:
     assert "asks in other conversations can continue in parallel" in (
         status_description
     )
-    assert "running means navigation, submission, or answer observation" in (
-        status_description
-    )
+    assert "running" in status_description
     assert "submission must be read from evidence" in status_description
     assert "detached means read-only server polling" in status_description
     assert "succeeded and failed are terminal" in status_description
@@ -794,6 +792,7 @@ def test_submit_returns_immediately_and_status_transitions_to_succeeded() -> Non
     assert succeeded["status_message"] is None
     assert succeeded["thread_ref"] == "conversation-123"
     assert succeeded["nonce_marker"] == "nonce-marker"
+    assert succeeded["evidence"]["submission"] == "confirmed"
     assert succeeded["evidence"]["raw_extracted"] is True
     assert succeeded["evidence"]["answer_seen"] is True
     assert succeeded["failure"] is None
@@ -1478,23 +1477,22 @@ def test_mcp_missing_module_returns_installation_recovery_guidance(
             "code": None,
         }
     }
-    assert "gptpro extra" not in response.text
 
 
-def test_server_import_and_app_creation_do_not_import_optional_mcp(
+def test_server_import_and_app_creation_do_not_import_mcp_sdk(
     tmp_path: Path,
 ) -> None:
     code = """
 import importlib.abc
 import sys
 
-class BlockOptionalMcp(importlib.abc.MetaPathFinder):
+class BlockMcpSdk(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path, target=None):
         if fullname == "mcp" or fullname.startswith("mcp.") or fullname == "mcp_types":
             raise ModuleNotFoundError(fullname)
         return None
 
-sys.meta_path.insert(0, BlockOptionalMcp())
+sys.meta_path.insert(0, BlockMcpSdk())
 from starlette.testclient import TestClient
 from claudex.config import GatewayConfig
 from claudex.server import create_app

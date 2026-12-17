@@ -1138,12 +1138,12 @@ def test_power_drift_heals_in_the_linked_menu_ignoring_other_portals(tmp_path, d
     )
 
 
-_LEGACY_POWER_SELECTOR = '[role="menuitem"][aria-label="Power"][aria-keyshortcuts][aria-describedby]'
+_POWER_SELECTOR_WITH_DESCRIPTION = '[role="menuitem"][aria-label="Power"][aria-keyshortcuts][aria-describedby]'
 
 
 def test_deterministic_power_fallback_does_not_need_a_healer(tmp_path):
     book = locators.LocatorBook(tmp_path / 'locators.json')
-    book.record_success('en', 'power', _LEGACY_POWER_SELECTOR)
+    book.record_success('en', 'power', _POWER_SELECTOR_WITH_DESCRIPTION)
     actions = asyncio.run(_run_ask(tmp_path, {'noDescription': True}, book=book))
     assert actions[0] == ['open', 'Medium'] and actions[-1] == ['send', 'Pro']
 
@@ -1156,7 +1156,7 @@ def test_deterministic_power_fallback_does_not_need_a_healer(tmp_path):
 def test_combined_power_drift_heals_once_and_reuses_the_proven_selector(tmp_path, drift):
     healer = _StructuralHealer()
     book = locators.LocatorBook(tmp_path / 'locators.json', healer=healer)
-    book.record_success('en', 'power', _LEGACY_POWER_SELECTOR)
+    book.record_success('en', 'power', _POWER_SELECTOR_WITH_DESCRIPTION)
     config = {**drift, 'shortcuts': 'ArrowRight', 'statusFormat': 'parentheses'}
     for current_book in (book, None):
         actions = asyncio.run(_run_ask(tmp_path, config, book=current_book))

@@ -48,10 +48,14 @@ Provider names must match `^[a-z][a-z0-9-]{0,31}$`, must be unique across
 families, and cannot be `codex`, `kimi`, `grok`, `claude`, or `anthropic`.
 The model ID after the provider prefix is supplied by the operator and is sent
 upstream without a gateway model allowlist. Unknown families or entry keys
-abort startup. Startup also fails when an Anthropic-compatible provider's
-`api_key` appears inside any custom provider name or `base_url`, or when any
-custom provider's `api_key` appears inside an Anthropic-compatible provider's
-name or `base_url`.
+abort startup.
+
+Keep every `api_key` out of **all** custom provider names and `base_url` values.
+If either the key or the public field belongs to an Anthropic-compatible
+provider, the overlap prevents startup. Overlap between Responses providers
+(including within one provider) can pass startup validation but makes
+`GET /admin/settings/mapping` return `500` and the affected provider report a
+binding error in `/health`.
 
 Custom providers are edited in `settings.json` only; the dashboard does not
 provide provider CRUD. Restart the daemon after changing a provider definition.
@@ -65,9 +69,8 @@ disabled provider.
 
 Each `custom_providers.openai_compatible` entry supports these fields:
 
-- `wire_api`: required; must be exactly `"responses"`. The backward-compatible
-  `wire_api="responses"` contract remains required; Chat Completions upstreams
-  are not supported.
+- `wire_api`: required; must be exactly `"responses"`. Chat Completions
+  upstreams are not supported.
 - `base_url`: required; an HTTPS URL, except that plain HTTP is allowed for loopback
   hosts. It may contain a path prefix. The gateway appends `/responses` for
   inference and `/models` for catalog discovery.
@@ -105,7 +108,7 @@ behavior. This setting does not select a vendor, infer model capabilities, or
 send vLLM-specific template parameters. It is not supported by the
 Anthropic-compatible family.
 
-A mapped request uses the existing Claude-to-Responses translation path. Apart
+A mapped request uses the Claude-to-Responses translation path. Apart
 from the optional effort mapping and target-scoped summary omission, the
 translated payload is sent as produced:
 custom providers do not receive the built-in Codex or Grok payload sanitizers,
@@ -128,19 +131,23 @@ rewriting does not apply, and `tool_schema_regex_compat` is not a valid key
 for this family. As on other Responses routes, the gateway omits the root
 `$schema` from outbound `parameters`, defaults a missing `type` to `"object"`,
 and adds `properties: {}` to object schemas missing `properties`. It restores
-the declared root dialect for local validation.
+the declared root dialect for local validation. For root function definitions,
+a missing or non-object `input_schema` (including `false`) becomes an object
+schema that accepts arbitrary keys. Inline custom tool definitions require an
+object schema with `type: "object"`.
 
 The same [Responses checks](providers.md#mcp-tool-search-and-context-usage) apply:
 
 - Before ordinary Responses inference and during token counting, an invalid
-  active function schema, an unsupported root `$schema` dialect, or a `$ref`
+  prepared function schema, an unsupported root `$schema` dialect, or a `$ref`
   that cannot be resolved within the schema returns `400 invalid_request_error`
   on `/v1/messages` and `/v1/messages/count_tokens`. Catalog lookups can run
   first, and a native Messages compaction reroute can bypass this check.
 - Each completed upstream function call is validated against the latest
   definition of that tool before a `tool_use` block is emitted. Arguments that
-  fail validation end the response with an API error instead of a tool call: a
-  stream `error` event, or `502` for a non-streaming request.
+  fail validation produce an API error instead of that call: an SSE `error`
+  event, or `502` for a non-streaming request. A streaming error cannot retract
+  valid calls already sent to the client.
 - `pattern` and `patternProperties` regexes use ECMAScript semantics, as a
   JavaScript schema validator would apply them; for example, `^\p{Lu}+$`
   matches uppercase letters in any script. The gateway evaluates them with the
@@ -266,9 +273,10 @@ For each Messages request, the gateway removes caller `Authorization` and
 `X-API-Key` credentials, removes connection-specific headers, removes the
 Claude OAuth beta marker, and sends the configured credential as
 `Authorization: Bearer <configured value>` only when `api_key` is provided.
-Without it, the request carries neither authentication header; caller credentials
-are never forwarded. Configured authentication is static: there is no browser or
-CLI OAuth flow, refresh, or automatic retry after `401` or `429`.
+Without it, the request carries neither authentication header. **Do not send
+secrets in other headers**: headers such as `Cookie` can reach the provider.
+Configured authentication is static: there is no browser or CLI OAuth flow,
+refresh, or automatic retry after `401` or `429`.
 
 The generic Messages relay supports streaming and non-streaming requests. It
 changes the outgoing top-level model to the mapped upstream model, then restores
@@ -286,7 +294,7 @@ apart from normal response-header filtering and error handling.
 The transport returns an open successful response to the generic relay. The
 relay then owns and closes that response on normal completion, cancellation,
 or stream failure. This ownership boundary is shared with Kimi, but the
-transport capabilities are not: Kimi has its existing CLI-derived
+transport capabilities are not: Kimi has CLI-derived
 authentication, live catalog, and native token counter, while a static
 Anthropic-compatible provider has only the configured Bearer credential and
 `/messages` transport.
@@ -319,14 +327,18 @@ shape, tools, thinking blocks, or streaming behavior. `GET /health` performs no
 remote I/O for a catalog-less static Messages provider, even when that provider
 is required by the model map.
 
-Model IDs for catalog-less providers must be entered manually in the Router's
-existing model field. Catalogs are autocomplete only for providers that expose
-one; manual IDs remain valid for every custom provider.
+Enter model IDs manually in the Router for catalog-less providers. For
+Responses providers, the catalog suggests IDs but does not restrict manual
+entry. **Readiness is separate**: `/health` requires a successful catalog
+lookup for each mapped custom Responses provider, even with a manual model ID.
+Overall [gateway readiness](getting-started.md#check-it-is-running) also
+requires Codex credentials even if no model maps to Codex.
 
-Use the dashboard connection test or call `POST /admin/test` with a complete
-`provider:model` target to perform one remote Messages verification before
-wiring a model. The test does not turn health readiness into a persistent remote
-entitlement guarantee.
+To verify a Messages provider before mapping a model, use the dashboard
+connection test or call `POST /admin/test` with a complete `provider:model`
+target. This sends a non-streaming `ping` request to the provider and can
+consume allowance. Success verifies that request, not tools, streaming, or
+future entitlement.
 
 Custom providers do not appear in subscription usage or billing views.
 
@@ -347,5 +359,4 @@ Z.AI is a possible use case for the generic Anthropic-compatible family only if
 the exact provider surface is tested against this contract. It is not a
 built-in provider: the gateway has no Z.AI default URL, constant,
 vendor-specific branch, or model allowlist. Do not guess a versioned operation
-URL. Live compatibility is guaranteed only for the exact provider surfaces and
-operations that have been validated live.
+URL. Test the exact provider endpoint, model, and operations you plan to use.

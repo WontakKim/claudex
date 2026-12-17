@@ -140,6 +140,7 @@ def test_gptpro_status_never_prints_cookie_values(
                     {
                         "name": gptpro_session.AUTH_COOKIE_PREFIX,
                         "value": secret,
+                        "domain": ".chatgpt.com",
                         "expires": 4_000_000_000,
                     }
                 ],
@@ -151,6 +152,7 @@ def test_gptpro_status_never_prints_cookie_values(
 
     assert gptpro_cli._gptpro_main(["status"]) == 0
     captured = capsys.readouterr()
+    assert "found a valid gptpro session" in captured.out
     assert secret not in captured.out
     assert secret not in captured.err
 

@@ -148,9 +148,8 @@ _SUBSCHEMA_KEYWORDS = frozenset(
     {
         "additionalProperties",
         "additionalItems",
-        # "items" also appears in _SUBSCHEMA_LIST_KEYWORDS: draft-07 lets it
-        # hold a single schema (here) or its older tuple form, an array of
-        # schemas (there).
+        # Draft-07 permits both a single schema and an array of schemas for
+        # "items", so it also appears in _SUBSCHEMA_LIST_KEYWORDS.
         "items",
         "propertyNames",
         "not",
@@ -450,9 +449,8 @@ def _sanitize_schema_patterns(node: Any, state: _SchemaRewriteState) -> Any:
 
     Nodes are rebuilt only when something below them changed, so the caller's
     input is never mutated and schemas without property escapes pass through
-    untouched. patternProperties key rewrites and schema-position local $ref
-    values are recorded in state so the caller can guard the pointers
-    against the renames.
+    untouched. Track patternProperties key renames and the presence of any
+    reference instruction so the caller can reject their combination.
     """
     if not isinstance(node, dict):
         return node
@@ -544,9 +542,8 @@ def _normalize_tool_parameters(
     if normalized.get("type") == "object" and "properties" not in normalized:
         normalized["properties"] = {}
     if not codex_regex_compat:
-        # Regex translation is Codex-specific: other Responses backends may
-        # validate patterns with a JavaScript engine that accepts \p{...}
-        # natively, so their schemas pass through verbatim.
+        # Other Responses backends may accept ECMAScript \p{...} escapes
+        # natively, so preserve regex syntax in the normalized schema.
         return normalized
     return normalize_tool_schema_regex(normalized)
 

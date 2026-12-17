@@ -32,7 +32,7 @@ The other GPT Pro scheduler variables are environment-only; see
 | `CLAUDEX_LOCAL_TOKEN` | unset | Bearer token required, when set, by the model request routes, the admin API behind the dashboard, and the GPT Pro `/mcp` endpoint; mandatory for non-loopback binds. `/health` and `/api/hello` stay unauthenticated; when a token is set, `/health` omits account ids, emails, and account names and replaces free-form error details with generic diagnostics unless a valid bearer token is supplied. Provider names and readiness stay unchanged. See [the passthrough interaction](model-mapping.md#mixing-claude-and-codex-models) |
 | `CLAUDEX_COMPACTION_MODEL` | unset | `compaction.model` setting: opt-in `<provider>:<model-id>` reroute target (Claude, Codex, Kimi, Grok, or a registered custom provider) for oversized Claude Code compaction requests; unset (default) disables the reroute entirely. See [Compaction reroute](compaction.md#compaction-reroute) |
 | `CLAUDEX_CLAUDE_ACCOUNT_ID` | unset | `claude_account.id` setting: registered Claude account ID to pin for Anthropic passthrough. With no pin, `disabled` and `fallback` forward client credentials. `balanced` uses the pool regardless of the pin. See [Serving with a registered account](claude-accounts.md#serving-with-a-registered-account-account-use) |
-| `CLAUDEX_CLAUDE_ACCOUNT_ROUTING` | unset | `claude_account.routing` setting as a JSON-encoded policy document. An absent or empty policy disables multi-account routing. [Ordered fallback](claude-accounts.md#ordered-fallback-across-registered-accounts) (`{"mode": "fallback"}`) requires a pin. [Balanced routing](claude-accounts.md#balanced-routing-across-the-pool) includes the local Claude Code login by default; use `{"mode": "balanced", "include_local_login": false}` to opt out. `include_local_login` defaults to `true`, applies only to balanced mode, and is read at startup from `settings.json` or this environment variable. Dashboard and admin API mode changes preserve it across disable/re-enable. |
+| `CLAUDEX_CLAUDE_ACCOUNT_ROUTING` | unset | `claude_account.routing` setting as a JSON-encoded policy document. An absent or empty policy disables multi-account routing. [Ordered fallback](claude-accounts.md#ordered-fallback-across-registered-accounts) (`{"mode": "fallback"}`) uses the pool only with a pin. Without one it forwards client credentials. [Balanced routing](claude-accounts.md#balanced-routing-across-the-pool) includes the local Claude Code login by default; use `{"mode": "balanced", "include_local_login": false}` to opt out. `include_local_login` defaults to `true`, applies only to balanced mode, and is read at startup from `settings.json` or this environment variable. Dashboard and admin API mode changes preserve it across disable/re-enable. |
 
 ## settings.json
 
@@ -114,15 +114,15 @@ A network error or lost response leaves the outcome uncertain: read
 `GET /admin/settings/compaction` or reload the dashboard before retrying.
 See [Compaction reroute](compaction.md#compaction-reroute)
 for trigger conditions, authentication, and
-[invalid legacy target correction](compaction.md#correcting-invalid-legacy-targets).
+[correcting invalid targets](compaction.md#correcting-invalid-targets).
 
 ### Codex service tier
 
 Use `"codex": {"service_tier": "fast"}` or
 `"codex": {"service_tier": "ultrafast"}` in the file; omit the setting for
 Standard. Other tier strings, including the wire value `priority`, fail startup
-validation. The runtime API requires one `service_tier` field with value
-`null`, `"fast"`, or `"ultrafast"` and returns the unchanged
+validation. A `PUT` requires one `service_tier` field with value
+`null`, `"fast"`, or `"ultrafast"`. Both `GET` and a successful `PUT` return the
 `{"service_tier": ..., "env_locked": boolean}` envelope. The routes require the
 local Host and, when `CLAUDEX_LOCAL_TOKEN` is set, an
 `Authorization: Bearer <local-token>` header:

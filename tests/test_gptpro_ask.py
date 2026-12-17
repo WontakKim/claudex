@@ -501,6 +501,7 @@ class _FakePage:
 
 
 def _install_clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    monkeypatch.delenv("GPTPRO_OVERALL_TIMEOUT_SECONDS", raising=False)
     clock = _FakeClock()
     monkeypatch.setattr(ask, "_monotonic", clock.monotonic)
     monkeypatch.setattr(locators._default_book, "monotonic", clock.monotonic)
@@ -657,10 +658,9 @@ def test_execute_ask_outcome_returns_tracking_metadata_and_notifies_once(
             ),
         )
     )
-    legacy_text = _run(_FakePage(raw_text="server **raw** markdown"))
     expected_marker = ask.build_nonce_marker("fixed-nonce")
 
-    assert outcome.text == legacy_text
+    assert outcome.text == "server **raw** markdown"
     assert outcome.marker == expected_marker
     assert page.filled_prompt == (
         f"{expected_marker}\n\nReview this code\n\n{expected_marker}"
@@ -3730,13 +3730,13 @@ def test_per_name_counters_cannot_override_current_binding_readiness(
 ) -> None:
     _install_clock(monkeypatch)
 
-    class OldCounterPage(_FakePage):
+    class EmptyCounterPage(_FakePage):
         async def evaluate(self, expression: str, argument: Any = None) -> Any:
             if expression == ask.attachments.READ_COMPOSER_ATTACHMENT_STATE_JS:
                 return {"ready": {}, "processing": {}, "failed": {}, "unknown": {}}
             return await super().evaluate(expression, argument)
 
-    page = OldCounterPage()
+    page = EmptyCounterPage()
     execution = ask._AskExecution(page, "question", None, attachment_paths=("notes.txt",))
     execution.composer_form_handle = page.form_handle
     execution.composer_selector = selectors.COMPOSER_SELECTOR

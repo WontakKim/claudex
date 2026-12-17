@@ -1,10 +1,9 @@
 """Codex, Kimi, and Grok subscription usage probes for the dashboard's Usage tab.
 
-The probes read local provider credentials and call each provider's own usage
-endpoint directly; gateway traffic plays no part. They are advisory: they
-never raise, returning a status dict whose "status" field is "ok",
-"unavailable" (no usable credentials), or "error" (the provider rejected or
-could not be reached).
+The probes use local credentials to query provider usage, not gateway traffic.
+They report "ok", "unavailable" for missing credentials or inapplicable quota,
+or "error" for handled HTTP and payload failures. Cancellation and unexpected
+errors propagate.
 """
 
 from __future__ import annotations
@@ -35,12 +34,12 @@ _CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 # every other call in this module this one writes, and burns something the
 # user cannot get back, so it only ever runs on an explicit request.
 _CODEX_RESET_CONSUME_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
-# Outcome codes the backend answers a consume request with (mirrors Orca).
+# Outcome codes the backend answers a consume request with.
 _CODEX_RESET_OUTCOMES = ("reset", "nothing_to_reset", "no_credit", "already_redeemed")
 
 _KIMI_USAGE_URL = "https://api.kimi.com/coding/v1/usages"
 
-# Tolerate the one-minute drift seen in older Codex bucket lengths.
+# Codex bucket lengths can differ by a minute from the nominal window.
 _WINDOW_TOLERANCE_MINUTES = 1
 
 def _map_codex_window(raw: Any) -> dict[str, Any] | None:
@@ -84,7 +83,7 @@ def _classify_codex_windows(
             session = window
         elif kind == "weekly" and weekly is None:
             weekly = window
-    # Unknown durations keep the legacy primary/session, secondary/weekly mapping.
+    # When duration is unknown, use primary for session and secondary for weekly.
     if session is None and primary and _codex_window_kind(primary["window_minutes"]) is None:
         session = primary
     if weekly is None and secondary and _codex_window_kind(secondary["window_minutes"]) is None:
@@ -93,7 +92,7 @@ def _classify_codex_windows(
 
 
 def _codex_backend_headers(credentials: CodexCredentials) -> dict[str, str]:
-    """Identify as the Codex client to the ChatGPT backend (mirrors Orca)."""
+    """Identify as the Codex client to the ChatGPT backend."""
     headers = {
         "Authorization": f"Bearer {credentials.access_token}",
         "User-Agent": "codex-cli",
@@ -221,7 +220,7 @@ async def consume_codex_reset_credit(
 
 
 # ---------------------------------------------------------------------------
-# Kimi usage — payload mapping mirrors Orca's kimi-fetcher
+# Kimi usage
 # ---------------------------------------------------------------------------
 
 
@@ -253,7 +252,7 @@ def _kimi_window_minutes(window: Any) -> float | None:
         return duration * 60
     if "DAY" in unit:
         return duration * 60 * 24
-    # MINUTE and unrecognized units both read as minutes (mirrors Orca).
+    # MINUTE and unrecognized units both read as minutes.
     return duration
 
 
@@ -264,7 +263,7 @@ def _map_kimi_quota(raw: Any, window_minutes: float | None) -> dict[str, Any] | 
     limit = _to_float(raw.get("limit"))
     used = _to_float(raw.get("used"))
     if used is None:
-        # Older responses only carry remaining; used = limit - remaining.
+        # Some quota responses report remaining capacity instead of usage.
         remaining = _to_float(raw.get("remaining"))
         if remaining is not None and limit is not None:
             used = limit - remaining
@@ -280,7 +279,7 @@ def _map_kimi_quota(raw: Any, window_minutes: float | None) -> dict[str, Any] | 
 
 
 def _map_kimi_session_window(limits: Any) -> dict[str, Any] | None:
-    """Pick the limits[] entry closest to a 5-hour session (mirrors Orca)."""
+    """Pick the limits[] entry closest to a 5-hour session."""
     if not isinstance(limits, list):
         return None
     best: dict[str, Any] | None = None
@@ -301,11 +300,7 @@ def _map_kimi_session_window(limits: Any) -> dict[str, Any] | None:
 async def fetch_kimi_usage(
     http_client: httpx.AsyncClient, auth_manager: KimiAuthManager
 ) -> dict[str, Any]:
-    """Fetch Kimi For Coding quota via the coding backend's usages endpoint.
-
-    Orca reads the Kimi CLI's credentials read-only; the gateway owns its
-    OAuth tokens, so the auth manager's refresh path applies as usual.
-    """
+    """Fetch Kimi coding quota using CLI credentials, refreshing them if stale."""
     try:
         credentials = await auth_manager.get_credentials()
     except Exception as exc:  # KimiAuthError and anything the file layer raises
@@ -354,10 +349,8 @@ async def fetch_kimi_usage(
 
 
 # --- Grok --------------------------------------------------------------------
-# Mirrors Orca's grok-fetcher: the chat-proxy billing endpoint is read with
-# the Grok CLI's OAuth session; the credits view carries the weekly window,
-# and the default view is the monthly-budget fallback for unified-billing
-# accounts whose credits view omits creditUsagePercent.
+# The credits view carries the weekly window. Unified-billing accounts can
+# omit creditUsagePercent, so the default view supplies a monthly fallback.
 
 _GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing"
 _GROK_BILLING_CREDITS_URL = _GROK_BILLING_URL + "?format=credits"
@@ -393,7 +386,7 @@ def _grok_has_confirmed_weekly_period(config: dict[str, Any]) -> bool:
 
     Monthly unified-billing responses can also carry a weekly currentPeriod;
     matching billing bounds identify Grok's omitted protobuf zero
-    unambiguously (mirrors Orca).
+    unambiguously.
     """
     period = config.get("currentPeriod")
     if not isinstance(period, dict) or period.get("type") != "USAGE_PERIOD_TYPE_WEEKLY":
@@ -468,7 +461,7 @@ async def _fetch_grok_billing(
 async def fetch_grok_usage(
     http_client: httpx.AsyncClient, auth_manager: GrokAuthManager
 ) -> dict[str, Any]:
-    """Fetch Grok quota via the Grok chat-proxy billing endpoint (mirrors Orca)."""
+    """Fetch Grok quota via the Grok chat-proxy billing endpoint."""
     try:
         credentials = await auth_manager.get_credentials()
     except Exception as exc:  # GrokAuthError and anything the file layer raises
@@ -501,7 +494,7 @@ async def fetch_grok_usage(
             status="ok",
             error=None,
             monthly=monthly,
-            # The tier rides the credits view's config, like Orca's fetcher.
+            # The monthly fallback may omit the tier reported by the credits view.
             plan_type=_grok_plan_tier(config) or _grok_plan_tier(fallback_config),
         )
     # A signed-in account whose billing views expose no quota has no bar to

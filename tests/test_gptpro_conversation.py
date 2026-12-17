@@ -13,7 +13,7 @@ NONCE_MARKER = conversation.build_nonce_marker(NONCE)
 CONVERSATION_ID = "0fdbc1f1-8f05-4cba-865b-b677490fba9c"
 ASTRA_MODEL_SLUG = "gpt-6.3-astra-wm"
 ASTRA_PRO_METADATA = {"model_slug": ASTRA_MODEL_SLUG, "thinking_effort": "ultra"}
-LEGACY_PRO_METADATA = {"model_slug": "gpt-6-pro"}
+GPT_6_PRO_METADATA = {"model_slug": "gpt-6-pro"}
 
 
 def test_is_conversation_id_accepts_mixed_case_canonical_uuid() -> None:
@@ -151,9 +151,9 @@ def test_verifies_selected_answer_ignoring_excluded_messages(
 @pytest.mark.parametrize(
     ("first_metadata", "final_metadata", "verification"),
     [
-        ({"model_slug": "gpt-6-thinking"}, LEGACY_PRO_METADATA, "model_mismatch"),
-        ({}, LEGACY_PRO_METADATA, "model_unverified"),
-        (LEGACY_PRO_METADATA, LEGACY_PRO_METADATA, "verified_pro"),
+        ({"model_slug": "gpt-6-thinking"}, GPT_6_PRO_METADATA, "model_mismatch"),
+        ({}, GPT_6_PRO_METADATA, "model_unverified"),
+        (GPT_6_PRO_METADATA, GPT_6_PRO_METADATA, "verified_pro"),
         ({"model_slug": ASTRA_MODEL_SLUG}, ASTRA_PRO_METADATA, "model_unverified"),
         (ASTRA_PRO_METADATA, {"model_slug": ASTRA_MODEL_SLUG}, "model_unverified"),
         (
@@ -185,17 +185,24 @@ def test_verifies_every_contributing_answer_message(
     assert turn.model_verification == verification
 
 
-def test_verifies_answer_model_only_when_terminal_message_contains_answer_text() -> None:
+@pytest.mark.parametrize(
+    ("terminal_parts", "expected"),
+    [([], "model_unverified"), (["answer"], "verified_pro")],
+)
+def test_verifies_answer_model_only_when_terminal_message_contains_answer_text(
+    terminal_parts: list[object], expected: str,
+) -> None:
     user = _node("user", None, "user", [NONCE_MARKER])
     draft = _node("draft", "user", "assistant", ["draft"], channel="final")
-    terminal = _node("terminal", "draft", "assistant", [], channel="final", end_turn=True)
-    terminal["message"]["metadata"] = {"model_slug": "gpt-6-pro"}
+    draft["message"]["metadata"] = GPT_6_PRO_METADATA
+    terminal = _node("terminal", "draft", "assistant", terminal_parts, channel="final", end_turn=True)
+    terminal["message"]["metadata"] = GPT_6_PRO_METADATA
     fixture = _conversation(user, draft, terminal, current_node="terminal")
 
     turn = conversation.extract_assistant_turn(fixture, NONCE_MARKER)
 
     assert turn is not None and turn.finished
-    assert turn.model_verification == "model_unverified"
+    assert turn.model_verification == expected
 
 
 def test_extracts_nonce_anchored_text_parts_and_finished_state() -> None:
@@ -449,7 +456,7 @@ def test_completion_report_url_requires_path_fragment_and_trusted_origin(
     assert conversation.is_completion_report_url(url) is expected
 
 
-def test_build_nonce_marker_uses_frozen_transport_label() -> None:
+def test_build_nonce_marker_uses_transport_label() -> None:
     assert NONCE_MARKER == f"[gptpro-transport-nonce:{NONCE}]"
 
 
@@ -623,7 +630,7 @@ def test_unchannelled_answer_excludes_text_addressed_to_tools() -> None:
         ),
         _node("tool-result", "tool-call", "tool", ["result"]),
         _node(
-            "answer", "tool-result", "assistant", ["Legacy answer."],
+            "answer", "tool-result", "assistant", ["Unchannelled answer."],
             recipient="all", end_turn=True,
         ),
         current_node="answer",
@@ -631,7 +638,7 @@ def test_unchannelled_answer_excludes_text_addressed_to_tools() -> None:
 
     assert conversation.extract_assistant_turn(
         fixture, NONCE_MARKER
-    ) == conversation.AssistantTurn(text="Legacy answer.", finished=True)
+    ) == conversation.AssistantTurn(text="Unchannelled answer.", finished=True)
 
 
 _FINAL_MESSAGE_ID = "11111111-2222-4333-8444-555555555555"

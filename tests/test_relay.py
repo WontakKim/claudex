@@ -362,7 +362,7 @@ def _upstream_error(status_code: int, error: dict) -> CodexUpstreamError:
 # the actual/limit token counts and trims exactly `actual - limit` leading
 # tokens before retrying compaction.
 _CLIENT_OVERFLOW_NUMBERS_RE = re.compile(
-    r"prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)", re.IGNORECASE
+    r"prompt is too long[^0-9]*([0-9]+)\s*tokens?\s*>\s*([0-9]+)", re.IGNORECASE
 )
 
 
@@ -467,8 +467,7 @@ def _gateway(
     codex_supports_ultrafast_tier: bool = False,
 ) -> tuple[TestClient, StubCodexClient]:
     app = server.create_app(config)
-    # The lifespan requires real Codex credentials, so set the state directly
-    # instead of entering the TestClient context manager.
+    # Inject transports without running startup credential and catalog probes.
     app.state.config = config
     app.state.compaction_last_reroute = None
     app.state.compaction_reroute_sequence = 0
@@ -814,7 +813,7 @@ def test_context_window_override_requires_exact_upstream_slug() -> None:
     assert stub.context_window_calls == ["gpt-5.6-sol"]
 
 
-def test_pre_stream_overflow_without_catalog_window_falls_back_to_legacy_message() -> None:
+def test_pre_stream_overflow_without_catalog_window_omits_token_counts() -> None:
     config = GatewayConfig(model_map={"opus": "codex:gpt-5.6-sol"})
     client, _ = _gateway(
         config,
@@ -1551,6 +1550,14 @@ def _parse_native_sse_json(body: bytes) -> list[tuple[str, dict[str, Any]]]:
     return events
 
 
+def _streamed_tool_calls(body: bytes) -> list[dict[str, Any]]:
+    return [
+        payload["content_block"]
+        for event, payload in _parse_native_sse_json(body)
+        if event == "content_block_start" and payload["content_block"]["type"] == "tool_use"
+    ]
+
+
 @pytest.mark.parametrize("chunk_split", ["whole", "lines", "bytes"])
 @pytest.mark.parametrize("error_policy", ["kimi", "custom"])
 def test_anthropic_stream_read_failure_emits_error_and_closes_once(
@@ -2124,7 +2131,7 @@ class StubOpenAICompatibleClient:
 
 @pytest.mark.parametrize(
     ("provider", "signature_namespace"),
-    [("codex", None), ("wrtn", "wrtn")],
+    [("codex", None), ("grok", None), ("wrtn", "wrtn")],
 )
 def test_responses_backend_translates_then_awaits_adapter_and_uses_bound_transport(
     monkeypatch: pytest.MonkeyPatch,
@@ -2160,13 +2167,13 @@ def test_responses_backend_translates_then_awaits_adapter_and_uses_bound_transpo
         payload: dict[str, Any], model: str
     ) -> dict[str, Any]:
         call_order.append(("adapt", payload, model))
-        assert payload is translated_payload
+        assert payload == translated_payload
         return adapted_payload
 
     def adapt_probe_payload(
         payload: dict[str, Any], model: str
     ) -> dict[str, Any]:
-        return payload
+        pytest.fail("inference must use the request adapter, not the probe adapter")
 
     class RecordingTransport(StubCodexClient):
         async def stream_responses(
@@ -2221,7 +2228,8 @@ def test_responses_backend_translates_then_awaits_adapter_and_uses_bound_transpo
     assert configured_custom_transport.payloads == []
 
 
-def test_anthropic_wire_dispatch_is_independent_of_provider_name() -> None:
+@pytest.mark.parametrize("provider", ["codex", "kimi"])
+def test_anthropic_wire_dispatch_uses_bound_policies_and_transport(provider: str) -> None:
     sent: list[tuple[bytes, dict[str, str]]] = []
     counted: list[tuple[bytes, dict[str, str]]] = []
     header_paths: list[str] = []
@@ -2250,9 +2258,9 @@ def test_anthropic_wire_dispatch_is_independent_of_provider_name() -> None:
         counted.append((body, headers))
         return httpx.Response(200, json={"input_tokens": 73})
 
-    config = GatewayConfig(model_map={"opus": "codex:native-model"})
+    config = GatewayConfig(model_map={"opus": f"{provider}:native-model"})
     client, codex_transport = _gateway(config, _failing_anthropic_handler)
-    client.app.state.route_backends["codex"] = AnthropicBackend(
+    client.app.state.route_backends[provider] = AnthropicBackend(
         transport=FakeNativeTransport(),
         header_policy=header_policy,
         error_policy=error_policy,
@@ -8238,7 +8246,7 @@ def test_leg_log_emission_failure_preserves_escaping_exception(
 
 # Provider-internal tools must not become native server tools or orphan client results.
 @pytest.mark.parametrize("server_tool", ["web_search", "analyze_image"])
-@pytest.mark.parametrize("tool_id", ["ws_legacy", "srvtoolu_gateway_test"])
+@pytest.mark.parametrize("tool_id", ["ws_unprefixed", "srvtoolu_gateway_test"])
 @pytest.mark.parametrize("route_kind", ["passthrough", "kimi", "custom"])
 @pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
 def test_messages_routes_replay_incompatible_server_tools_as_text(
@@ -8344,10 +8352,10 @@ def test_account_routes_normalize_server_tools_before_metadata_rewrite(
     )
     body = _account_body()
     body["messages"].insert(0, {"role": "assistant", "content": [
-        {"type": "server_tool_use", "id": "ws_legacy", "name": server_tool,
+        {"type": "server_tool_use", "id": "ws_unprefixed", "name": server_tool,
          "input": {"query": "q"}},
         {"type": "tool_result" if server_tool == "analyze_image" else "web_search_tool_result",
-         "tool_use_id": "ws_legacy", "content": []},
+         "tool_use_id": "ws_unprefixed", "content": []},
     ]})
     response = client.post(path, json=body)
     assert response.status_code == 200
@@ -8377,10 +8385,10 @@ def test_balanced_routes_normalize_server_tool_history(
         _enable_balanced(client, handler)
         body = _balanced_body(_new_session_id())
         body["messages"].insert(0, {"role": "assistant", "content": [
-            {"type": "server_tool_use", "id": "ws_legacy", "name": server_tool,
+            {"type": "server_tool_use", "id": "ws_unprefixed", "name": server_tool,
              "input": {"query": "q"}},
             {"type": "tool_result" if server_tool == "analyze_image" else "web_search_tool_result",
-         "tool_use_id": "ws_legacy", "content": []},
+         "tool_use_id": "ws_unprefixed", "content": []},
         ]})
         response = client.post(path, json=body)
         assert response.status_code == 200
@@ -8397,10 +8405,10 @@ def test_compaction_reroute_normalizes_server_tools_without_mutating_fallback(
 ) -> None:
     body = _compaction_body("claude-opus-4-6")
     body["messages"].insert(0, {"role": "assistant", "content": [
-        {"type": "server_tool_use", "id": "ws_legacy", "name": server_tool,
+        {"type": "server_tool_use", "id": "ws_unprefixed", "name": server_tool,
          "input": {"query": "q"}},
         {"type": "tool_result" if server_tool == "analyze_image" else "web_search_tool_result",
-         "tool_use_id": "ws_legacy", "content": []},
+         "tool_use_id": "ws_unprefixed", "content": []},
     ]})
     window = context_overflow.estimate_overflow_prompt_tokens(body) - 1
     captured: list[httpx.Request] = []
@@ -8714,7 +8722,10 @@ def test_rejected_call_diagnostic_identifies_transmitted_target_and_source(
     assert response.status_code == (200 if stream else 502)
     assert "missing required keys" in response.text
     assert "max_results" in response.text
-    assert '"tool_use"' not in response.text
+    if stream:
+        assert not _streamed_tool_calls(response.content)
+    else:
+        assert response.json()["error"]["type"] == "api_error"
     assert len(stub.payloads) == 1
     records = [record for record in caplog.records if record.getMessage().startswith("tool_validation_failure ")]
     assert len(records) == 1
@@ -8754,7 +8765,10 @@ def test_rejected_argument_diagnostics_exclude_values_and_dynamic_paths(
         response = client.post("/v1/messages", json=body)
     assert response.status_code == (200 if stream else 502)
     assert "CANARY" not in response.text + caplog.text
-    assert '"tool_use"' not in response.text
+    if stream:
+        assert not _streamed_tool_calls(response.content)
+    else:
+        assert response.json()["error"]["type"] == "api_error"
     assert len(stub.payloads) == 1
     messages = [record.getMessage() for record in caplog.records
                 if record.getMessage().startswith("tool_validation_failure ")]
@@ -9036,7 +9050,7 @@ def test_argument_validation_does_not_block_relay_event_loop(stream, monkeypatch
             if stream:
                 result = ''.join([chunk async for chunk in _translate_claude_sse({}, events(), **kwargs)])
                 assert 'event: error' in result
-                assert '"type": "tool_use"' not in result
+                assert not _streamed_tool_calls(result.encode())
             else:
                 result = await _aggregate_claude_response({}, events(), **kwargs)
                 assert result.status_code == 502
@@ -9131,7 +9145,7 @@ def test_translator_schema_timeout_is_nonblocking_and_mapped_to_api_error(stream
             if stream:
                 response = ''.join([chunk async for chunk in _translate_claude_sse({}, upstream, function_schemas={})])
                 assert 'event: error' in response
-                assert '"type": "tool_use"' not in response
+                assert not _streamed_tool_calls(response.encode())
             else:
                 response = await _aggregate_claude_response({}, upstream, function_schemas={})
                 assert response.status_code == 502
@@ -9167,7 +9181,7 @@ def test_terminal_less_function_stream_is_api_error(stream, validated, delivered
             assert 'without a terminal response event' in result
             assert 'event: message_stop' not in result
             assert 'event: message_delta' not in result
-            assert result.count('"type": "tool_use"') == (int(delivered) if validated else 1)
+            assert len(_streamed_tool_calls(result.encode())) == (int(delivered) if validated else 1)
         else:
             result = await _aggregate_claude_response({}, upstream, **kwargs)
             assert result.status_code == 502
@@ -9240,7 +9254,7 @@ def test_call_identity_errors_are_relay_api_errors_without_duplicate_execution(s
         if stream:
             result = ''.join([chunk async for chunk in _translate_claude_sse({}, upstream, **kwargs)])
             assert result.count('event: error') == 1
-            assert result.count('"type": "tool_use"') == 1
+            assert len(_streamed_tool_calls(result.encode())) == 1
             assert 'event: message_stop' not in result
             assert 'signature_delta' not in result
         else:
@@ -9273,7 +9287,7 @@ def test_deep_emitted_argument_snapshot_comparison_is_depth_safe(stream, changed
         upstream = _finalizing_upstream(flags, events)
         if stream:
             result = ''.join([chunk async for chunk in _translate_claude_sse({}, upstream, **kwargs)])
-            assert result.count('"type": "tool_use"') == 1
+            assert len(_streamed_tool_calls(result.encode())) == 1
             assert result.count('event: error') == int(changed)
             assert result.count('event: message_delta') == int(not changed)
             assert result.count('event: message_stop') == int(not changed)

@@ -19,7 +19,7 @@ from claudex.translate.thought_signature import (
 # Mirrors the Claude Code client's contract regex: without a match it falls
 # back to trimming 20% per retry instead of the exact actual/limit overflow.
 _CLIENT_OVERFLOW_RE = re.compile(
-    r"prompt is too long[^0-9]*(\d+)\s*tokens?\s*>\s*(\d+)", re.IGNORECASE
+    r"prompt is too long[^0-9]*([0-9]+)\s*tokens?\s*>\s*([0-9]+)", re.IGNORECASE
 )
 
 
@@ -830,19 +830,19 @@ def test_tool_use_timing_unchanged_with_custom_provider() -> None:
             },
         },
     ]
-    legacy_events = _run_stream({}, codex_events)
+    builtin_events = _run_stream({}, codex_events)
     custom_provider_events = _run_stream(
         {}, codex_events, custom_provider="gemprov"
     )
 
-    assert custom_provider_events[: len(legacy_events)] == legacy_events
-    assert [event_name for event_name, _ in legacy_events] == [
+    assert custom_provider_events[: len(builtin_events)] == builtin_events
+    assert [event_name for event_name, _ in builtin_events] == [
         "content_block_start",
         "content_block_delta",
         "content_block_delta",
         "content_block_stop",
     ]
-    assert [event_name for event_name, _ in custom_provider_events[len(legacy_events) :]] == [
+    assert [event_name for event_name, _ in custom_provider_events[len(builtin_events) :]] == [
         "content_block_start",
         "content_block_delta",
         "content_block_stop",
@@ -855,7 +855,7 @@ def _generated_tool_id_counter_value(tool_id: str) -> int:
     return int(match.group(1))
 
 
-def test_generated_tool_id_order_unchanged_with_parked_empty_call_id() -> None:
+def test_generated_tool_ids_follow_start_order_for_parked_calls() -> None:
     events = _run_stream(
         {},
         [
@@ -1712,7 +1712,7 @@ def test_context_overflow_reports_char_based_estimate_above_floor() -> None:
     assert int(match.group(1)) == expected
 
 
-def test_context_overflow_without_context_window_matches_legacy_behavior() -> None:
+def test_context_overflow_without_context_window_prefixes_the_upstream_message() -> None:
     message = context_overflow.rewrite_context_overflow_message(
         "context_length_exceeded", "Your input exceeds the context window of this model."
     )
@@ -1800,7 +1800,7 @@ def test_phraseless_invalid_pair_does_not_mint_a_poison_pair() -> None:
     assert _CLIENT_OVERFLOW_RE.search(message) is None
 
 
-def test_phraseless_valid_pair_is_preserved_after_legacy_prefix() -> None:
+def test_phraseless_valid_pair_is_preserved_after_adding_overflow_prefix() -> None:
     message = context_overflow.rewrite_context_overflow_message("context_length_exceeded", "300 tokens > 200")
     match = _CLIENT_OVERFLOW_RE.search(message)
     assert match is not None
@@ -1844,12 +1844,13 @@ def test_overlong_numeric_capture_without_enrichment_is_neutralized() -> None:
     assert "prompt is too long" in message.lower()
 
 
-def test_unicode_numerals_are_not_treated_as_client_parseable() -> None:
+@pytest.mark.parametrize("pair", ["٩٩٩ tokens > ١٠", "299200 tokens > ٢٧٢٠٠٠"])
+def test_unicode_numerals_are_not_treated_as_client_parseable(pair: str) -> None:
     # JavaScript's \d matches ASCII digits only; a pair written with Unicode
     # decimal digits must not be preserved as if the client could parse it.
     message = context_overflow.rewrite_context_overflow_message(
         "context_length_exceeded",
-        "prompt is too long: ٩٩٩ tokens > ١٠",
+        f"prompt is too long: {pair}",
         estimated_tokens=10,
         context_window=272_000,
     )

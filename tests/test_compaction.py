@@ -241,14 +241,10 @@ def test_non_dict_final_message_returns_false() -> None:
 # --- Contract-drift guard ------------------------------------------------------
 
 
-def test_signal_a_constants_match_the_locked_claude_code_2_1_223_contract() -> None:
-    failure_hint = (
-        "the Claude Code 2.1.223 binary must be re-verified before updating "
-        "this constant"
-    )
-    assert compaction.SIGNAL_A_PREFIX == "CRITICAL: Respond with TEXT ONLY", failure_hint
-    assert compaction.SIGNAL_A_MARKER == "Your task is to create a detailed summary", failure_hint
-    assert compaction.SIGNAL_A_CONTRACT_VERSION == "2.1.223", failure_hint
+def test_compaction_markers_match_the_claude_code_2_1_223_wire_contract() -> None:
+    assert compaction.SIGNAL_A_PREFIX == "CRITICAL: Respond with TEXT ONLY"
+    assert compaction.SIGNAL_A_MARKER == "Your task is to create a detailed summary"
+    assert compaction.SIGNAL_A_CONTRACT_VERSION == "2.1.223"
 
 
 # --- build_reroute_payload ------------------------------------------------

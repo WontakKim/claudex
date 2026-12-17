@@ -189,9 +189,9 @@ def test_catastrophic_regex_is_bounded_and_validation_recovers(regex_dialect, ke
             schema = {"properties": {"value": {"pattern": expression}}}
             bad, good = {"value": value}, {"value": "a"}
         else:
-            schema = {"patternProperties": {expression: {}}, "additionalProperties": False}
-            if keyword == "unevaluatedProperties":
-                schema = {"allOf": [{"patternProperties": {expression: {}}}], "unevaluatedProperties": False}
+            schema = {"patternProperties": {expression: {}}}
+            if keyword != "patternProperties":
+                schema[keyword] = False
             bad, good = {value: 1}, {"a": 1}
         validators = compile_function_validators({"lookup": schema}, regex_dialect=dialect)
         pool = patterns._python_worker_pool if dialect == "python" else patterns._ecmascript_worker_pool
@@ -200,9 +200,16 @@ def test_catastrophic_regex_is_bounded_and_validation_recovers(regex_dialect, ke
         old_process = worker._process
         started = time.monotonic()
         try:
-            validate_function_arguments(validators, "lookup", json.dumps(bad))
-        except TranslationError:
-            pass
+            if keyword == "pattern":
+                validate_function_arguments(validators, "lookup", json.dumps(bad))
+            else:
+                # Isolate the compiled keyword: a sibling patternProperties
+                # check could otherwise time out before this handler runs.
+                validator = validators["lookup"]
+                check = validator.VALIDATORS[keyword]
+                list(check(validator, schema[keyword], bad, schema))
+        except TranslationError as error:
+            assert "timed out" in str(error), error
         else:
             raise AssertionError("catastrophic regex did not raise TranslationError")
         assert time.monotonic() - started < 5
@@ -224,34 +231,32 @@ def test_catastrophic_regex_is_bounded_and_validation_recovers(regex_dialect, ke
 
 
 @pytest.mark.parametrize("regex_dialect", ["python", "ecmascript"])
-def test_validation_budget_is_shared_by_all_regex_keywords(regex_dialect, monkeypatch):
+@pytest.mark.parametrize("schema", [
+    {"properties": {"value": {"allOf": [{"pattern": "a"}, {"pattern": "b"}, {"pattern": "c"}]}}},
+    {"properties": {"value": {"pattern": "a"}}, "patternProperties": {"^v": {"pattern": "b"}}},
+], ids=["repeated-pattern", "mixed-keywords"])
+def test_validation_budget_is_shared_across_regex_checks(regex_dialect, schema, monkeypatch):
     import time
     import claudex.translate.schema_patterns as patterns
     from claudex.translate.tool_validation import compile_function_validators, validate_function_arguments
 
-    schema = {"properties": {"value": {"allOf": [{"pattern": "a"}, {"pattern": "b"}, {"pattern": "c"}]}}}
     validators = compile_function_validators({"lookup": schema}, regex_dialect=regex_dialect)
-    if regex_dialect == "python":
-        matcher_class = patterns._PythonPatternMatcher
-        program_name = "_PYTHON_PATTERN_PROGRAM"
-        program = patterns._PYTHON_PATTERN_PROGRAM.replace("import json, re, sys", "import json, re, sys, time")
-        program = program.replace("request = json.loads(line)", "request = json.loads(line); time.sleep(0.1)")
-    else:
-        matcher_class = patterns._PatternMatcher
-        program_name = "_PATTERN_PROGRAM"
-        program = patterns._PATTERN_PROGRAM.replace('try{', 'try{Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,100);')
-    worker = patterns._RegexWorker(regex_dialect)
-    monkeypatch.setattr(matcher_class, "_pool", worker)
-    monkeypatch.setattr(patterns, program_name, program)
+    exchange = patterns._RegexWorker._exchange
+    workers = []
+
+    # Each exchange fits on its own, but three distinct matches exceed the call budget.
+    def delayed_exchange(worker, request):
+        workers.append(worker)
+        time.sleep(0.1)
+        return exchange(worker, request)
+
+    monkeypatch.setattr(patterns._RegexWorker, "_exchange", delayed_exchange)
     monkeypatch.setattr(patterns, "PATTERN_VALIDATION_TIMEOUT_SECONDS", 0.25)
     started = time.monotonic()
-    try:
-        with pytest.raises(TranslationError, match="timed out"):
-            validate_function_arguments(validators, "lookup", '{"value":"abc"}')
-        assert time.monotonic() - started < 0.6
-        assert worker._process is None
-    finally:
-        worker.close()
+    with pytest.raises(TranslationError, match="timed out"):
+        validate_function_arguments(validators, "lookup", '{"value":"abc"}')
+    assert time.monotonic() - started < 0.6
+    assert workers[-1]._process is None
 
 
 def test_python_adapter_preserves_native_regex_semantics_and_errors():
@@ -411,7 +416,7 @@ def test_worker_pool_bounds_idle_workers_and_closes_all_checkouts(regex_dialect)
         for worker in workers[:-1]:
             pool.release(worker)
         assert len(pool._idle) == MAX_IDLE_PATTERN_WORKERS_PER_DIALECT
-        assert processes[-2].poll() is not None, "excess idle worker was not reaped"
+        assert sum(process.poll() is None for process in processes[:-1]) == MAX_IDLE_PATTERN_WORKERS_PER_DIALECT
         assert processes[-1].poll() is None, "checked-out worker was closed prematurely"
     finally:
         pool.close()

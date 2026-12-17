@@ -28,12 +28,8 @@ VALID_CODEX_SERVICE_TIERS = ("fast", "ultrafast")
 
 VALID_LOG_LEVELS = ("debug", "info", "warning", "error")
 
-# Settings-file key for every supported variable: the environment variable
-# name minus its CLAUDEX_ prefix, lowercased (the CLI-home variables —
-# CODEX_HOME, GROK_HOME, KIMI_CODE_HOME — having no prefix, keep their full
-# names). New configuration must be registered here to be loadable from
-# either source; read_settings_file rejects unknown keys so typos fail at
-# boot instead of being silently ignored.
+# Dotted keys identify fields in nested settings groups. File validation
+# and environment overrides share this registry so unknown file keys fail at boot.
 SETTINGS_KEYS: dict[str, str] = {
     "host": "CLAUDEX_HOST",
     "port": "CLAUDEX_PORT",
@@ -51,9 +47,8 @@ SETTINGS_KEYS: dict[str, str] = {
     "kimi_code_home": "KIMI_CODE_HOME",
     "local_token": "CLAUDEX_LOCAL_TOKEN",
     "log_level": "CLAUDEX_LOG_LEVEL",
-    # Opt-in: which native Claude or registered custom-provider model receives
-    # oversized compaction requests. An absent key or resolved empty string
-    # disables the feature — there is no separate "enabled" flag.
+    # Native Claude, built-in and custom destinations share this setting.
+    # An absent key or resolved empty string disables rerouting.
     "compaction.model": "CLAUDEX_COMPACTION_MODEL",
     # An absent or empty serving pin leaves client credentials in use
     # unless the relay is in "balanced" mode.

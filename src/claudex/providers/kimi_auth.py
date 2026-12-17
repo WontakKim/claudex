@@ -116,8 +116,7 @@ class KimiAuthManager:
         )
 
     def _load_device_id(self) -> str | None:
-        # A missing or unreadable device identity never blocks a request; the
-        # header is advisory metadata on the OAuth endpoints.
+        # The OAuth device header is advisory; omit it on file I/O errors.
         try:
             device_id = self._device_id_file.read_text(encoding="utf-8").strip()
         except OSError:

@@ -265,14 +265,13 @@ def test_load_or_create_fingerprint_seed_losing_publication_syncs_directory(
     assert any("could not be made durable" in message for message in caplog.messages)
 
 
-def test_selection_uuid_session_key_digest_unchanged_after_refactor() -> None:
+def test_selection_uuid_session_key_uses_canonical_uuid_and_v1_framing() -> None:
     seed = b"routing-digest-compatibility-seed"
     raw_spelling = _CANONICAL_UUID.upper()
     canonical_utf8 = _CANONICAL_UUID.encode("utf-8")
     expected_digest = hmac.new(
         seed,
-        _SESSION_KEY_DOMAIN
-        + b"\x00uuid\x00"
+        b"claudex-session-key-v1\x00uuid\x00"
         + len(canonical_utf8).to_bytes(8, "big")
         + canonical_utf8,
         hashlib.sha256,

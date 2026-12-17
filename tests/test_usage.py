@@ -627,7 +627,7 @@ def test_fetch_codex_usage_promax_with_only_weekly_window(window_key: str) -> No
     assert result["reset_credits_available"] is None
 
 
-def test_fetch_codex_usage_classifies_unknown_durations_legacy_way() -> None:
+def test_fetch_codex_usage_classifies_unknown_durations_by_window_position() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -1009,7 +1009,7 @@ def test_fetch_grok_usage_accepts_top_level_config() -> None:
 
 def test_fetch_grok_usage_confirmed_weekly_period_means_zero_used() -> None:
     # Grok omits the protobuf zero, so a missing percent with matching billing
-    # bounds is a full weekly budget, not absent data (mirrors Orca).
+    # bounds is a full weekly budget, not absent data.
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,

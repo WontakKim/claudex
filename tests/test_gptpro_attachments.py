@@ -2160,7 +2160,7 @@ _BINDING_GRAPH_PROGRAM = r"""
     const strongCheck = new Function(`return (${input.form_current});`)();
     if (!strongCheck(form, '.composer') || !snapshot.valid || snapshot.bindings.length !== 1 ||
         snapshot.bindings[0].state !== 'ready' || snapshot.bindings[0].alias !== 'upload-1') {
-      throw new Error('coherent form regression requires one valid current ready bound card before mutation');
+      throw new Error('expected one valid current ready bound card before form mutation');
     }
     if (mode === 'form-hidden') form.style.visibility = 'hidden';
     else if (mode === 'form-search') composer.attributes.push({ name: 'role', value: 'search' });
@@ -2517,7 +2517,7 @@ def test_current_card_conflicts_or_failure_never_count_as_partial_success(
         '<div id="thread-bottom-container"><form id="other" data-chatgpt-composer></form></div>'
         '<form id="intended" data-chatgpt-composer>'
         '<div class="ProseMirror" contenteditable="true" role="textbox"><br></div></form>',
-        attachments.COMPOSER_SELECTOR, id="redesigned",
+        attachments.COMPOSER_SELECTOR, id="chatgpt-composer",
     ),
 ])
 def test_standalone_upload_pins_composer_form_before_local_drop(
@@ -3079,13 +3079,18 @@ def test_cancellation_during_preflight_disposes_handles_and_observers_without_dr
         path.write_text("synthetic", encoding="utf-8")
         page = _FakePage(states=[_attachment_state()])
         waiting = asyncio.Event()
+        preflight_calls: list[str] = []
         original = page.evaluate_handle
         async def evaluate_handle(script: str, argument: Any = None) -> Any:
             handle = await original(script, argument)
             if script == attachments.CREATE_ATTACHMENT_DROP_PREFLIGHT_JS:
-                async def evaluate(_script: str, _argument: Any = None) -> Any:
-                    waiting.set()
-                    await asyncio.Event().wait()
+                original_evaluate = handle.evaluate
+                async def evaluate(expression: str, options: Any = None) -> Any:
+                    preflight_calls.append(expression)
+                    if "preflight.read()" in expression:
+                        waiting.set()
+                        await asyncio.Event().wait()
+                    return await original_evaluate(expression, options)
                 handle.evaluate = evaluate
             return handle
         page.evaluate_handle = evaluate_handle
@@ -3096,6 +3101,7 @@ def test_cancellation_during_preflight_disposes_handles_and_observers_without_dr
             await task
         assert all(handle.dispose_calls == 1 for handle in page.handles)
         assert page.listeners == {"response": []}
+        assert not any("preflight.dispatch()" in expression for expression in preflight_calls)
         assert not any(script == attachments.DISPATCH_ATTACHMENT_DROP_JS for script, _ in page.evaluate_calls)
     asyncio.run(run())
 

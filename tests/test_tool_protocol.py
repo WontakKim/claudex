@@ -422,8 +422,8 @@ def test_anthropic_hosted_search_is_explicitly_unsupported(inline: bool, tool_ty
         compile_tool_state(request)
 
 
-def test_root_builtin_missing_schema_keeps_legacy_normalization_compatibility() -> None:
-    definitions = [{"type": "bash_20250124", "name": "bash"}, {"name": "old_custom"}]
+def test_root_builtin_and_custom_tools_allow_missing_schemas() -> None:
+    definitions = [{"type": "bash_20250124", "name": "bash"}, {"name": "custom_tool"}]
     assert compile_tool_state({"tools": definitions}).tools == definitions
 
 

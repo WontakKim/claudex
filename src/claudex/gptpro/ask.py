@@ -101,8 +101,7 @@ COMPOSER_ELEMENT_READBACK_PROBE_JS = r"""
 }
 """
 
-# Watchdog bound from ask submission.
-# Long-running workloads raise it via GPTPRO_OVERALL_TIMEOUT_SECONDS.
+# Default browser-stage ceiling, measured from before navigation, not from Send.
 OVERALL_TIMEOUT_SECONDS = 900.0
 HEARTBEAT_INTERVAL_SECONDS = 30.0
 
@@ -225,9 +224,7 @@ class AskAttemptFailure:
 class AskCallbacks:
     """Observation callbacks for one ask execution.
 
-    Providers thread the whole bundle so adding a future callback touches
-    the bundle instead of every signature. `on_detached` is observed by the
-    runtime layer only; execute_ask_outcome ignores it.
+    Only the runtime observes `on_detached`; `execute_ask_outcome` ignores it.
     """
 
     on_status: Callable[[str], None] | None = None
@@ -358,17 +355,10 @@ def _string_headers(value: object) -> dict[str, str]:
 
 
 class _AskExecution:
-    """Drive one ask through its linear execution pipeline.
+    """Run one browser attempt and classify submission and recovery evidence.
 
-    The pipeline runs listeners, deadline setup, navigation and authentication,
-    composer fill with attachments, pre-submit stability, send, nonce echo lock,
-    completion monitoring, and classification. Methods group callback emission
-    (`_status` and `_notify_*`), deadline/time helpers, network listeners and
-    retry classification, navigation/challenge checks, the submit sequence,
-    nonce echo locking with anchor recovery, and backend turn polling.
-    Raw-server-markdown answers, the nonce-anchored turn, network-first
-    completion, and retry/failure classification are frozen behavior contracts.
-    Callers rely on them, so behavioral changes require live verification.
+    Network and DOM signals trigger checks; only a completed, nonce-matched
+    server turn with verified Pro metadata can supply the Markdown answer.
     """
 
     def __init__(

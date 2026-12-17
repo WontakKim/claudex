@@ -177,7 +177,7 @@ def test_api_key_entry_is_used_without_refresh(tmp_path: Path) -> None:
     assert credentials.email is None
 
 
-def test_legacy_web_login_entry_is_rejected(tmp_path: Path) -> None:
+def test_web_login_entry_is_rejected(tmp_path: Path) -> None:
     auth_file = tmp_path / "auth.json"
     auth_file.write_text(
         json.dumps(

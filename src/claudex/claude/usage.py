@@ -1,11 +1,8 @@
-"""Claude subscription usage probes for the dashboard's Usage tab.
+"""Claude subscription usage for the dashboard's Status tab and account pool.
 
-Claude usage comes from the Anthropic OAuth usage API with the Claude Code
-credentials (macOS Keychain or ~/.claude/.credentials.json).
-
-The probes are advisory: they never raise, returning a status dict whose
-"status" field is "ok", "unavailable" (no usable credentials), or "error"
-(the provider rejected or could not be reached).
+Probes use the local CLI token or a registered account's bearer. Results are
+advisory: "ok", "unavailable" (no usable credentials), or "error". A rejected
+refresh grant propagates so the caller can mark the account for reauthentication.
 """
 
 from __future__ import annotations
@@ -40,8 +37,7 @@ logger = logging.getLogger(__name__)
 
 _CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 _CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
-# Match the Claude Code CLI's user-agent to stay aligned with the OAuth
-# usage API contract (mirrors Orca's claude-fetcher).
+# The OAuth usage API expects the Claude Code CLI's user-agent format.
 _CLAUDE_CODE_USER_AGENT = "claude-code/2.1.0"
 _CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 _KEYCHAIN_TIMEOUT_SECONDS = 3.0
@@ -236,11 +232,9 @@ async def fetch_claude_account_usage(
 ) -> tuple[dict[str, Any], float | None]:
     """Per-registered-account usage probe using the account's own bearer.
 
-    Documented deviation from this module's never-raise contract:
     `ClaudeAccountReauthRequiredError` propagates so the caller can mark the
-    registry row needs-reauth. Every other failure returns a normal
-    `provider_result` envelope. A 401 result gets one force-refresh retry,
-    mirroring the serving path.
+    registry row needs-reauth. Other authentication errors return an unavailable
+    result. A 401 result gets one force-refresh retry, mirroring the serving path.
     """
     try:
         credentials = await auth_manager.get_credentials()

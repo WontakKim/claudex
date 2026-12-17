@@ -1,7 +1,4 @@
-"""Tests for the `claudex-gateway account {add,list,remove}` CLI subcommands.
-
-Two testing strategies are used, matching the conventions already
-established by `test_claude_capture.py` and `test_main.py`:
+"""Tests for the `claudex-gateway account {add,list,remove,use}` CLI subcommands.
 
 - Scenarios that need a real process boundary (signal delivery, a `pty` for
   an interactive prompt, top-level argv routing) spawn
@@ -246,7 +243,7 @@ def test_routing_unknown_account_syntax_exits_2(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "argv", [[], ["--foreground"], ["unknown-top-level-arg"]], ids=["empty", "foreground", "unknown-arg"]
 )
-def test_routing_broken_config_regression_matrix(tmp_path: Path, argv: list[str]) -> None:
+def test_gateway_dispatch_rejects_invalid_settings(tmp_path: Path, argv: list[str]) -> None:
     _write_broken_settings(tmp_path)
     result = _run_cli(_clean_env(), *argv, timeout=10)
     assert result.returncode == 1
@@ -582,20 +579,33 @@ def test_list_table_headers_and_date_format(
     assert re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", lines[1])
 
 
-def test_list_does_not_read_credentials_files_even_when_corrupt(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """`account list` reads only registry.json: corrupt, missing per-account
-    credential files must never affect it (does_not_read_credentials)."""
+def test_list_does_not_read_credentials_files_even_when_corrupt() -> None:
     record = _add_record()
     account_dir = paths.accounts_dir("claude") / record.id
     (account_dir / "credentials.json").write_text("{not valid json at all", encoding="utf-8")
     (account_dir / "oauth-account.json").unlink()
 
-    exit_code = accounts._account_main(["list"])
-    out = capsys.readouterr().out
-    assert exit_code == 0
-    assert record.email in out
+    # Audit hooks cannot be uninstalled, so observe file opens in a child process.
+    script = """
+import os
+import sys
+from claudex.cli.accounts import _account_main
+
+def record_open(event, args):
+    if event == 'open' and not isinstance(args[0], int):
+        print(os.path.basename(os.fsdecode(args[0])), file=sys.stderr)
+
+sys.addaudithook(record_open)
+sys.exit(_account_main(['list']))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=_clean_env(), capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert record.email in result.stdout
+    opened = set(result.stderr.splitlines())
+    assert "registry.json" in opened
+    assert opened.isdisjoint({"credentials.json", "oauth-account.json"})
 
 
 # ---------------------------------------------------------------------------
@@ -635,9 +645,8 @@ def test_no_secret_output_sentinel_absent_on_success_and_failure(
 
 
 # ---------------------------------------------------------------------------
-# `account use` — serving-account selection through the compact-style
-# daemon-aware channel. The probe and admin transport are stubbed exactly as
-# test_main.py's compact tests do; settings writes go to the isolated HOME.
+# `account use` exercises channel selection with a stubbed daemon probe and
+# admin transport. File-based changes use the isolated HOME.
 # ---------------------------------------------------------------------------
 
 

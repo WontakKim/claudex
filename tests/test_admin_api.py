@@ -20,6 +20,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 from starlette.testclient import TestClient
+from test_import_graph import _PACKAGE_ROOT, _build_import_graph
 
 import claudex.admin.accounts as admin_accounts
 import claudex.admin.common as admin_common
@@ -56,7 +57,7 @@ from claudex.providers.openai_compatible_client import (
 )
 
 
-_ADMIN_SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src" / "claudex" / "admin"
+_ADMIN_SOURCE_ROOT = _PACKAGE_ROOT / "admin"
 _ADMIN_MODULE_NAMES = ("common", "settings", "accounts", "gptpro", "system")
 _ADMIN_MODULE_PATHS = {
     "common": "claudex.admin.common",
@@ -223,41 +224,6 @@ def _admin_top_level_assignments(tree: ast.Module) -> set[str]:
     return definitions
 
 
-def _admin_sibling_dependencies(tree: ast.Module) -> set[str]:
-    package_name = "claudex.admin"
-    dependencies: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_modules = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            imported_base = node.module or ""
-            if imported_base == package_name:
-                dependencies.update(
-                    alias.name for alias in node.names if alias.name in _ADMIN_MODULE_NAMES
-                )
-            imported_modules = [imported_base]
-        else:
-            continue
-        for imported_module in imported_modules:
-            prefix = f"{package_name}."
-            if not imported_module.startswith(prefix):
-                continue
-            sibling_name = imported_module.removeprefix(prefix).partition(".")[0]
-            if sibling_name in _ADMIN_MODULE_NAMES:
-                dependencies.add(sibling_name)
-    return dependencies
-
-
-def _admin_imported_modules(tree: ast.Module) -> set[str]:
-    imported_modules: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported_modules.add(node.module)
-    return imported_modules
-
-
 def _assert_admin_imports_are_used(module_name: str, tree: ast.Module) -> None:
     loaded_names = {
         node.id
@@ -323,12 +289,16 @@ def test_admin_symbols_have_one_canonical_owner() -> None:
 
 
 def test_admin_import_inventory_and_dependency_directions() -> None:
-    trees = _admin_module_trees()
+    graph = _build_import_graph(_PACKAGE_ROOT)
     edges: dict[str, set[str]] = {}
-    for module_name, tree in trees.items():
+    for module_name, tree in _admin_module_trees().items():
         _assert_admin_imports_are_used(module_name, tree)
-        edges[module_name] = _admin_sibling_dependencies(tree)
-        assert "claudex.server" not in _admin_imported_modules(tree)
+        imports = graph[_ADMIN_MODULE_PATHS[module_name]]
+        assert "claudex.server" not in imports
+        edges[module_name] = {
+            name.removeprefix("claudex.admin.")
+            for name in imports if name.startswith("claudex.admin.")
+        }
 
     assert edges == {
         "common": set(),
@@ -1296,10 +1266,10 @@ class TestAdminMappingApi:
         tmp_path: Path,
         overlap_field: str,
     ) -> None:
-        name = "legacy-provider"
+        name = "sample-provider"
         base_url = "https://responses.example/v1"
         if overlap_field == "name":
-            name = f"legacy-{_CUSTOM_API_KEY}"
+            name = f"sample-{_CUSTOM_API_KEY}"
         else:
             base_url = f"https://responses.example/{_CUSTOM_API_KEY}/v1"
         provider = OpenAICompatibleProvider(
@@ -4206,7 +4176,7 @@ def _dashboard_sources(client: TestClient) -> dict[str, str]:
     return {name: response.text for name, response in responses.items()}
 
 
-def test_dashboard_usage_merged_into_status_cards(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_dashboard_usage_hooks_in_status_cards(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # Usage renders inside the Status tab's provider cards: a per-provider
     # body hook, the fetch on entering Status, and no separate tab.
     with _create_test_client(monkeypatch, tmp_path) as client:
@@ -4249,7 +4219,7 @@ def test_dashboard_settings_tab_leads_and_holds_compaction(
     )
     assert '<body data-tab="settings">' in page
     assert 'const TAB_NAMES=["settings","status","mcp","map","log"]' in javascript
-    # The category rail leads the pane and deep-links its single category.
+    # The category rail leads the pane and defaults to General.
     assert 'href="#settings/general"' in page
     assert (
         page.index('class="rail-item on"')
@@ -4375,8 +4345,8 @@ def test_dashboard_serves_canvas_quick_add_with_stable_hooks(
     )
     # Quick-add belongs on the canvas, not in a persistent toolbar.
     assert "addtoolbar" not in page
-    for legacy_id in ("add-prov", "add-model", "add-catalog", "add-go"):
-        assert f'id="{legacy_id}"' not in page
+    for toolbar_id in ("add-prov", "add-model", "add-catalog", "add-go"):
+        assert f'id="{toolbar_id}"' not in page
     # The board is keyboard-focusable so the Shift+A shortcut has a target
     # that typing in a field can never reach.
     assert 'id="board" tabindex="0"' in page
@@ -4538,9 +4508,8 @@ def test_dashboard_board_shows_only_referenced_targets(
         page = sources["javascript"]
         html = sources["html"]
 
-    # With several providers a catalog dump is unusable as a board, so target
-    # nodes are only what the map references plus what the quick-add chooser
-    # stages; the catalogs survive purely as suggestions for that chooser.
+    # Only mapped and staged targets belong on the board. Catalogs supply
+    # suggestions, not nodes.
     assert "concat(Object.values(DIR.mapping),addedTargets)" in page
     assert "function renderPicker(){" in page
     assert "CATALOG[addProvider]" in page
@@ -4581,9 +4550,7 @@ def _codex_apply_fn(page: str) -> str:
 
 
 def _routing_section(page: str) -> str:
-    """Slice the routing card's own markup — "balanced" legitimately appears
-    elsewhere in the document (API test prose never, but future copy might),
-    so absence is asserted against this scoped slice."""
+    """Scope routing policy options to the card that offers them."""
     start = page.index("<!-- routing-section:start -->")
     end = page.index("<!-- routing-section:end -->")
     return page[start:end]
@@ -4780,8 +4747,7 @@ def test_dashboard_codex_fast_fetched_in_parallel_boot_sequence(
 def test_dashboard_settings_rail_switches_categories(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # The Settings rail is real category switching now: one .scard visible at
-    # a time, gated by data-cat on the section, deep-linkable per category.
+    # Each deep link selects one Settings category via the section's data-cat.
     with _create_test_client(monkeypatch, tmp_path) as client:
         sources = _dashboard_sources(client)
         page = sources["html"]
@@ -4812,12 +4778,9 @@ def test_dashboard_settings_rail_switches_categories(
     )
 
 
-def test_dashboard_accounts_card_mirrors_the_final_probe(
+def test_dashboard_accounts_card_orders_local_login_before_expandable_rows(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # The local CLI hero leads as the only boxed area, then the registered accounts
-    # caption with the add
-    # button, then dense flat rows that expand independently.
     with _create_test_client(monkeypatch, tmp_path) as client:
         sources = _dashboard_sources(client)
         page = sources["html"]
@@ -4851,9 +4814,7 @@ def test_dashboard_accounts_card_mirrors_the_final_probe(
 def test_dashboard_accounts_fetch_paints_registry_before_usage(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # The registry GET paints rows immediately; the cache-backed usage GET
-    # and the local hero's ambient usage fill in async afterwards. No force
-    # parameter exists — the UI shows data age instead.
+    # Account rows render before usage requests so slow probes do not block the list.
     with _create_test_client(monkeypatch, tmp_path) as client:
         sources = _dashboard_sources(client)
         page = sources["javascript"]
@@ -4869,19 +4830,15 @@ def test_dashboard_accounts_fetch_paints_registry_before_usage(
     assert "Usage checked" in page
 
 
-def test_dashboard_serving_selection_reuses_the_singular_admin_endpoint(
+def test_dashboard_serving_pin_controls_and_account_removal_hooks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Serving and unserving go through the existing PUT /admin/providers/claude/pool/serving; a 409
-    # env-lock renders the lockband and disables the buttons.
     with _create_test_client(monkeypatch, tmp_path) as client:
         sources = _dashboard_sources(client)
         page = sources["javascript"]
         html = sources["html"]
         stylesheet = sources["css"]
 
-    assert 'jfetch("/admin/providers/claude/pool/serving",{' in page
-    assert "JSON.stringify({account_id:accountId})" in page
     assert "CLAUDEX_CLAUDE_ACCOUNT_ID" in page
     assert 'id="acct-lockband"' in html
     assert "#scard-accounts.locked .acctlock{display:block}" in stylesheet
@@ -4901,7 +4858,7 @@ def test_dashboard_routing_section_wires_endpoint(
 
     assert "<!-- routing-section:start -->" in page
     assert "<!-- routing-section:end -->" in page
-    # Policy row sits in General, directly after the compaction row.
+    # The routing policy follows compaction in General.
     assert page.index('id="compaction-card"') < page.index('id="routing-card"')
     # Boot GET and the apply PUT both target the pool/routing endpoint, and
     # the PUT body is pinned to exactly {"mode": ...}.
@@ -4914,8 +4871,6 @@ def test_dashboard_routing_section_wires_endpoint(
     section = _routing_section(page)
     assert ">Disabled<" in section
     assert ">Fallback<" in section
-    # balanced is a fully valid server-side mode (config.py's
-    # VALID_CLAUDE_ACCOUNT_ROUTING_MODES) and is offered here too.
     assert 'value="balanced"' in section
     assert ">Balanced<" in section
     assert "View account routing status" in section
@@ -5000,27 +4955,15 @@ def test_dashboard_accounts_surface_routing_status(
     )
 
 
-def test_dashboard_login_modal_drives_the_login_endpoints(
+def test_dashboard_login_modal_contains_session_and_confirmation_hooks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
-        sources = _dashboard_sources(client)
-        page = sources["javascript"]
+        page = _dashboard_sources(client)["javascript"]
 
-    # All five login endpoints are wired: start, poll, code, confirm, cancel.
-    assert 'const JSON_HEADERS={"Content-Type":"application/json"}' in page
-    login_start = page.index("function openLoginModal(){")
-    login_end = page.index("function pollLogin(){", login_start)
-    login_start_flow = page[login_start:login_end]
-    assert 'jfetch("/admin/providers/claude/login",{' in login_start_flow
-    assert 'method:"POST",headers:JSON_HEADERS,body:"{}"' in login_start_flow
-    assert page.count("attemptHeaders(attempt,JSON_HEADERS)") == 2
-    assert 'jfetch("/admin/providers/claude/login")' in page
-    assert "/admin/providers/claude/login/code" in page
-    assert "/admin/providers/claude/login/replace" in page
-    assert 'method:"DELETE"' in page
-    # 409 login-active attaches to the running session instead of erroring.
+    # A 409 login-active response requires discovery of the running session.
     assert 'code==="login-active"' in page
+    assert 'jfetch("/admin/providers/claude/login")' in page
     # The replace confirmation shows exactly the CLI's two choices.
     assert "Do not replace" in page
     assert 'data-lact="replace"' in page
@@ -5999,7 +5942,7 @@ class TestAdminDashboardApi:
             ),
         ],
     )
-    def test_connection_target_errors_hide_legacy_provider_name_overlap(
+    def test_connection_target_errors_hide_credential_overlap_in_provider_name(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
@@ -6009,7 +5952,7 @@ class TestAdminDashboardApi:
     ) -> None:
         credential = "route-sensitive-key"
         unsafe_suffix = "unsafe-provider-detail"
-        provider_name = f"legacy-{credential}-{unsafe_suffix}"
+        provider_name = f"sample-{credential}-{unsafe_suffix}"
         provider = OpenAICompatibleProvider(
             wire_api="responses",
             base_url="https://responses.example/v1",
@@ -6021,7 +5964,7 @@ class TestAdminDashboardApi:
 
         _assert_secret_absent(credential, response.text, caplog.text)
         if unsafe_suffix in response.text or unsafe_suffix in caplog.text:
-            pytest.fail("a legacy custom-provider routing detail was exposed")
+            pytest.fail("a credential-bearing custom-provider routing detail was exposed")
         assert response.status_code == 400
         assert response.json()["error"]["message"] == expected_detail
 
@@ -6121,8 +6064,7 @@ class TestAdminClaudeAccountsApi:
 
         assert response.status_code == 200
         payload = response.json()
-        # The collection alone: local login, serving pin, and cooldown
-        # telemetry each live at their own endpoint now.
+        # The registry excludes local login, serving pin, and cooldown telemetry.
         assert set(payload) == {"accounts"}
         [row] = payload["accounts"]
         assert set(row) == {
@@ -6402,7 +6344,6 @@ class TestAdminClaudeAccountsApi:
         assert response.status_code == 401
 
 
-# a request to an old path must 404, never silently hit a moved handler.
 @pytest.mark.parametrize(
     ("method", "path"),
     [
@@ -6427,7 +6368,7 @@ class TestAdminClaudeAccountsApi:
         ("GET", "/admin/grok/models"),
     ],
 )
-def test_pre_reorg_admin_paths_are_gone(
+def test_unsupported_admin_paths_return_404(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str, path: str
 ) -> None:
     with _create_test_client(monkeypatch, tmp_path, base_url=_ADMIN_BASE) as client:

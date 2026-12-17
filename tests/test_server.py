@@ -27,7 +27,6 @@ from starlette.testclient import TestClient
 import claudex.admin.settings as admin_settings
 import claudex.admin.system as admin_system
 import claudex.relay.balanced as relay_balanced
-import claudex.relay.endpoints as relay_endpoints
 import claudex.relay.kimi as relay_kimi
 import claudex.relay.openai_backend as relay_openai_backend
 import claudex.relay.registered as relay_registered
@@ -949,51 +948,44 @@ def test_route_backend_registry_mismatch_fails_at_boot(
     assert str(exc_info.value) == expected_message
 
 
-def test_responses_dispatch_reads_route_registry_without_provider_client_branches() -> None:
-    relay_source = inspect.getsource(
-        relay_openai_backend._relay_via_responses_backend
-    )
-    assert "route_backends" in relay_source
-    for legacy_dispatch in (
-        "codex_client",
-        "grok_client",
-        "custom_provider_clients",
-        "sanitize_grok_payload",
-        'provider == "codex"',
-        'provider == "grok"',
-    ):
-        assert legacy_dispatch not in relay_source
+@pytest.mark.parametrize("provider", ["codex", "grok", "custom"])
+def test_admin_connection_probe_uses_bound_adapter_and_transport_without_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str,
+) -> None:
+    adapted_models = []
+    sent_models = []
 
-    endpoint_source = inspect.getsource(relay_endpoints)
-    assert "route_backends" in endpoint_source
-    assert 'route.provider == "kimi"' not in endpoint_source
-    assert "kimi_client" not in endpoint_source
-    assert "route_backends" not in inspect.getsource(relay_kimi)
+    def adapt_probe_payload(payload: dict[str, Any], model: str) -> dict[str, Any]:
+        adapted_models.append(model)
+        return {**payload, "model": "adapted-model"}
 
+    class ProbeTransport:
+        async def list_models(self) -> list[str]:
+            pytest.fail("an ordinary connection probe must not require a catalog lookup")
 
-def test_admin_connection_probe_selects_transport_and_payload_policy_from_binding() -> None:
-    handler_source = inspect.getsource(admin_system._handle_admin_connection_test)
-    responses_probe_source = inspect.getsource(admin_system._probe_responses_route)
-    registry_source = inspect.getsource(admin_system._get_route_backend)
-    assert "route_backends" in registry_source
-    assert responses_probe_source.count("backend.adapt_probe_payload(") == 1
-    assert "backend.transport.stream_responses(" in responses_probe_source
-    assert "list_models" not in responses_probe_source
-    assert "adapt_probe_payload" not in inspect.getsource(
-        relay_openai_backend._relay_via_responses_backend
-    )
-    for legacy_selection in (
-        "request.app.state.codex_client",
-        "request.app.state.kimi_client",
-        "request.app.state.grok_client",
-        "request.app.state.custom_provider_clients",
-        'route.provider == "codex"',
-        'route.provider == "grok"',
-        'route.provider == "kimi"',
-        "sanitize_grok_payload",
-    ):
-        assert legacy_selection not in handler_source
-        assert legacy_selection not in responses_probe_source
+        async def stream_responses(
+            self, payload: dict[str, Any], session_id: str,
+        ) -> AsyncIterator[dict[str, Any]]:
+            sent_models.append(payload["model"])
+            yield {"type": "response.created", "response": {"model": "reported-model"}}
+
+    config = GatewayConfig(custom_providers={"custom": _custom_provider()})
+    with _create_test_client(
+        monkeypatch, tmp_path, config=config, base_url="http://127.0.0.1:8787",
+    ) as client:
+        backends = client.app.state.route_backends
+        transport = ProbeTransport()
+        backends[provider] = replace(
+            backends[provider], transport=transport, adapt_probe_payload=adapt_probe_payload,
+            catalog_loader=transport.list_models,
+        )
+        response = client.post("/admin/test", json={"target": f"{provider}:requested-model"})
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert response.json()["response_model"] == "reported-model"
+    assert adapted_models == ["requested-model"]
+    assert sent_models == ["adapted-model"]
 
 
 def test_messages_routes_enforce_local_bearer_token(
@@ -1010,7 +1002,7 @@ def test_messages_routes_enforce_local_bearer_token(
         assert response.json()["error"]["type"] == "authentication_error"
 
 
-def test_removed_responses_direction_routes_return_404(
+def test_unsupported_responses_and_model_list_routes_return_404(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
@@ -1292,13 +1284,6 @@ def _record_reset_keys(
 
 
 def _compaction_section(page: str) -> str:
-    """Slice out only the Compaction card's own markup, by its own markers.
-
-    `claude-haiku` must never appear as a curated compaction option, but the
-    Router tab's `CLAUDE_KEYS` array legitimately mentions bare "haiku"
-    elsewhere in the same document — so absence has to be asserted against
-    this scoped slice, never the whole page.
-    """
     start = page.index("<!-- compaction-section:start -->")
     end = page.index("<!-- compaction-section:end -->")
     return page[start:end]
@@ -1313,9 +1298,6 @@ def _compaction_apply_fn(page: str) -> str:
 
 
 def _routing_section(page: str) -> str:
-    """Slice the routing card's own markup — "balanced" legitimately appears
-    elsewhere in the document (API test prose never, but future copy might),
-    so absence is asserted against this scoped slice."""
     start = page.index("<!-- routing-section:start -->")
     end = page.index("<!-- routing-section:end -->")
     return page[start:end]

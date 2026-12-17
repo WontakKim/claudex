@@ -788,7 +788,7 @@ def test_malformed_carrier_dropped_fail_closed() -> None:
          "data:image/jpeg;base64,aGVsbG8="),
         ({"data": "aGVsbG8="}, "data:application/octet-stream;base64,aGVsbG8="),
     ],
-    ids=["base64", "legacy-base64", "legacy-data"],
+    ids=["base64", "base64-mime-type", "data-only"],
 )
 def test_image_block_becomes_data_url(source: dict, image_url: str) -> None:
     payload = translate_claude_request_to_codex(
@@ -908,7 +908,7 @@ def test_mixed_user_images_preserve_order_through_validation(
          "data:image/jpeg;base64,aGVsbG8="),
         ({"data": "aGVsbG8="}, "data:application/octet-stream;base64,aGVsbG8="),
     ],
-    ids=["url", "base64", "legacy-base64", "legacy-data"],
+    ids=["url", "base64", "base64-mime-type", "data-only"],
 )
 def test_tool_result_images_preserve_content_through_validation(
     source: dict, image_url: str, is_mixed: bool, is_error: bool,
@@ -1078,15 +1078,9 @@ def test_empty_tools_emit_no_tool_fields() -> None:
         assert "parallel_tool_calls" not in payload
 
 
-# Claude Code emits ECMAScript u-mode regexes whose \p{...} Unicode property
-# escapes the Codex upstream rejects with "'<pattern>' is not a 'regex'". The
-# upstream validator behaves like Python's re module (inferred from that
-# error message, not verified against its implementation). This is the
-# retained Artifact tool regex in a reconstructed propertyNames fixture;
-# the original full schema and the field's product role were not captured.
-# Codex regex compatibility is opt-in per request
-# because the same translation serves custom Responses backends that may
-# validate with a JavaScript engine instead.
+# This synthetic propertyNames fixture uses an ECMAScript pattern with
+# Unicode property escapes. Codex rejects those escapes, while JavaScript
+# validators accept them, so the Responses rewrite is specific to Codex.
 _ARTIFACT_PROPERTY_NAMES_PATTERN = (
     "^(?!__.*__$)[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\"\\\\./[\\]]{1,200}$"
 )
@@ -1625,7 +1619,7 @@ def test_pattern_properties_renames_with_local_refs_fail_fast() -> None:
         codex_regex_compat=True,
     )
     (renamed,) = payload["tools"][0]["parameters"]["patternProperties"]
-    assert renamed != "^\\p{Zl}$"
+    assert renamed not in no_ref["patternProperties"]
 
 
 @pytest.mark.parametrize(
@@ -2128,19 +2122,19 @@ def test_native_search_pair_retains_public_context_without_opaque_state(precompi
     from claudex.translate.tool_protocol import compile_tool_state
 
     request = {
-        "model": "claude-opus-review-synthetic", "max_tokens": 64,
-        "metadata": {"user_id": "verify-D2-synthetic-session"},
+        "model": "claude-opus-synthetic", "max_tokens": 64,
+        "metadata": {"user_id": "synthetic-search-session"},
         "tools": [{"type": "web_search_20250305", "name": "web_search"}],
         "messages": [
             {"role": "user", "content": "Find the latest release information."},
             {"role": "assistant", "content": [
-                {"type": "server_tool_use", "name": "web_search", "id": "srvtoolu_D2_native",
-                 "input": {"query": "D2_QUERY_MARKER violet atlas release announcement"}},
-                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_D2_native",
+                {"type": "server_tool_use", "name": "web_search", "id": "srvtoolu_native",
+                 "input": {"query": "QUERY_MARKER violet atlas release announcement"}},
+                {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_native",
                  "content": [{"type": "web_search_result",
-                              "title": "D2_TITLE_MARKER Violet Atlas official announcement",
-                              "url": "https://example.invalid/d2-source-marker", "page_age": None,
-                              "encrypted_content": "D2_SYNTHETIC_NATIVE_OPAQUE_CONTENT_NOT_REAL_CIPHERTEXT"}]},
+                              "title": "TITLE_MARKER Violet Atlas official announcement",
+                              "url": "https://example.invalid/search-source-marker", "page_age": None,
+                              "encrypted_content": "SYNTHETIC_NATIVE_OPAQUE_CONTENT_NOT_REAL_CIPHERTEXT"}]},
             ]},
             {"role": "user", "content": "Give the title and link of the source from that search."},
         ],
@@ -2159,15 +2153,15 @@ def test_native_search_pair_retains_public_context_without_opaque_state(precompi
             {"type": "input_text", "text": "Find the latest release information."},
         ]},
         {"type": "message", "role": "assistant", "content": [
-            {"type": "output_text", "text": 'Web search input: {"query": "D2_QUERY_MARKER violet atlas release announcement"}'},
-            {"type": "output_text", "text": 'Web search results: [{"type": "web_search_result", "title": "D2_TITLE_MARKER Violet Atlas official announcement", "url": "https://example.invalid/d2-source-marker", "page_age": null}]'},
+            {"type": "output_text", "text": 'Web search input: {"query": "QUERY_MARKER violet atlas release announcement"}'},
+            {"type": "output_text", "text": 'Web search results: [{"type": "web_search_result", "title": "TITLE_MARKER Violet Atlas official announcement", "url": "https://example.invalid/search-source-marker", "page_age": null}]'},
         ]},
         {"type": "message", "role": "user", "content": [
             {"type": "input_text", "text": "Give the title and link of the source from that search."},
         ]},
     ]
     assert payload["tools"] == [{"type": "web_search"}]
-    assert "D2_SYNTHETIC_NATIVE_OPAQUE_CONTENT_NOT_REAL_CIPHERTEXT" not in json.dumps(payload)
+    assert "SYNTHETIC_NATIVE_OPAQUE_CONTENT_NOT_REAL_CIPHERTEXT" not in json.dumps(payload)
     assert request == original
     assert normalize_server_tool_history(request) is request
 

@@ -23,10 +23,8 @@ from typing import Any
 
 from claudex.translate.server_tool_history import normalize_server_tool_history
 
-# These three literals were extracted from the Claude Code 2.1.223 client
-# binary and form a versioned contract with that exact release. They must
-# only be changed after re-verifying the new literal text against the
-# updated Claude Code client binary -- never edit them speculatively.
+# The prefix and marker match the client wire format identified by
+# SIGNAL_A_CONTRACT_VERSION. A looser match can reroute ordinary user text.
 SIGNAL_A_PREFIX = "CRITICAL: Respond with TEXT ONLY"
 SIGNAL_A_MARKER = "Your task is to create a detailed summary"
 SIGNAL_A_CONTRACT_VERSION = "2.1.223"
@@ -84,9 +82,8 @@ def is_compaction_request(body: object) -> bool:
         return True
     if not isinstance(content, list):
         return False
-    # Claude Code 2.1.286 captures use these exact loaded-tool note texts.
-    # A later instruction boundary is accepted only after such notes;
-    # non-text blocks, including tool_result/tool_reference, remain ignored.
+    # Only standalone loaded-tool notes can precede the instruction.
+    # Skipping arbitrary text could treat a quoted prompt as a request.
     parts = [block["text"] for block in content
              if isinstance(block, dict) and block.get("type") == "text"
              and isinstance(block.get("text"), str)]

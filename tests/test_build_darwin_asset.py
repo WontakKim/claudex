@@ -59,19 +59,6 @@ def test_default_export_includes_gptpro_dependencies() -> None:
     assert {"mcp", "playwright", "greenlet", "cryptography"} <= exported_names
 
 
-def test_darwin_asset_script_installs_default_dependencies_and_checks_architecture() -> None:
-    script = (_REPOSITORY_ROOT / "scripts" / "build-darwin-asset.sh").read_text(
-        encoding="utf-8"
-    )
-
-    assert "uv export --frozen --no-dev --no-emit-project --no-hashes" in script
-    assert "--extra" not in script
-    assert "--all-extras" not in script
-    assert '"dist/claudex_gateway-${VERSION}-py3-none-any.whl"' in script
-    assert "-name '*.so' -o -name '*.dylib'" in script
-    assert 'lipo "${native_file}" -verify_arch arm64' in script
-
-
 def test_darwin_asset_smoke_uses_staged_python_without_user_packages(tmp_path: Path) -> None:
     root, environment = _asset_fixture(tmp_path, "Darwin")
     result = _run_asset_fixture(root, environment)
@@ -134,19 +121,8 @@ def test_gptpro_setup_documents_both_installations() -> None:
     assert "./bin/claudex-gateway gptpro doctor" in documentation
     assert "uv sync" in documentation
     assert "uv run claudex-gateway gptpro login" in documentation
-    assert "latest release tarball" in documentation
+    assert "uv run claudex-gateway gptpro doctor" in documentation
     assert "--extra" not in documentation
-    assert "sync the project dependencies first" in documentation
-    normalized_documentation = " ".join(documentation.split())
-    assert (
-        "downloads the matching Playwright Chromium automatically"
-        in normalized_documentation
-    )
-    assert "normal per-user cache" in normalized_documentation
-    assert (
-        "does not write a browser into the extracted release directory"
-        in normalized_documentation
-    )
 
 
 def test_gptpro_copy_describes_default_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -514,6 +490,14 @@ def test_darwin_build_keeps_lipo_and_both_bundled_smokes(tmp_path: Path) -> None
     result = _run_asset_fixture(root, environment)
     assert result.returncode == 0, result.stdout + result.stderr
     events = _build_events(environment)
+    commands = [event["uv"] for event in events if "uv" in event]
+    [export] = [command for command in commands if command[0] == "export"]
+    assert {"--frozen", "--no-dev", "--no-emit-project", "--no-hashes"} <= set(export)
+    assert not any(arg.split("=")[0] in {"--extra", "--all-extras"} for arg in export)
+    [install] = [command for command in commands if command[:2] == ["pip", "install"]]
+    assert install[install.index("-r") + 1] == export[export.index("-o") + 1]
+    assert "dist/claudex_gateway-0.17.0-py3-none-any.whl" in install
+
     checked = [event["lipo"][0] for event in events if "lipo" in event]
     for suffix in (
         "python/bin/python3", "runtime.dylib", "native.so", "native.dylib",
@@ -634,20 +618,22 @@ def test_linux_build_requires_host_python_before_assembly(tmp_path: Path) -> Non
     assert not (root / "build").exists()
 
 
-@pytest.mark.parametrize('override', [None, 'false', 'auto:10', 'true', ''])
-def test_claudex_launcher_enables_search_and_preserves_explicit_overrides(
-    tmp_path: Path, override: str | None
-) -> None:
-    script = (_REPOSITORY_ROOT / 'scripts/build-darwin-asset.sh').read_text()
-    launcher = script.split('cat > "${STAGE}/bin/claudex" <<\'EOF\'\n', 1)[1].split('\nEOF', 1)[0]
-    (tmp_path / 'claudex').write_text(launcher)
-    (tmp_path / 'claudex-gateway').write_text('#!/bin/sh\nexit 0\n')
-    (tmp_path / 'claudex-gateway').chmod(0o755)
-    (tmp_path / 'claude').write_text('#!/bin/sh\nprintf "%s" "$ENABLE_TOOL_SEARCH"\n')
-    (tmp_path / 'claude').chmod(0o755)
-    env = {**os.environ, 'PATH': str(tmp_path) + os.pathsep + os.environ['PATH']}
-    env.pop('ENABLE_TOOL_SEARCH', None)
-    if override is not None:
-        env['ENABLE_TOOL_SEARCH'] = override
-    result = subprocess.run(['sh', str(tmp_path / 'claudex')], env=env, text=True, capture_output=True, check=True)
-    assert result.stdout == ('true' if override is None else override)
+def test_claudex_launcher_enables_search_and_preserves_explicit_overrides(tmp_path: Path) -> None:
+    root, environment = _asset_fixture(tmp_path)
+    result = _run_asset_fixture(root, environment)
+    assert result.returncode == 0, result.stdout + result.stderr
+    with tarfile.open(root / "build/claudex-gateway-0.17.0-darwin-arm64.tar.gz") as archive:
+        launcher = archive.getmember("./bin/claudex")
+        assert launcher.mode & 0o111
+        (tmp_path / "claudex").write_bytes(archive.extractfile(launcher).read())
+    _write_executable(tmp_path / "claudex-gateway", "#!/bin/sh\nexit 0\n")
+    _write_executable(tmp_path / "claude", '#!/bin/sh\nprintf "%s" "${ENABLE_TOOL_SEARCH-unset}"\n')
+    for override in (None, "false", "auto:10", "true", ""):
+        env = {"PATH": str(tmp_path) + os.pathsep + environment["PATH"]}
+        if override is not None:
+            env["ENABLE_TOOL_SEARCH"] = override
+        result = subprocess.run(
+            ["/bin/sh", str(tmp_path / "claudex")], env=env, text=True,
+            capture_output=True, check=True, timeout=10,
+        )
+        assert result.stdout == ("true" if override is None else override)

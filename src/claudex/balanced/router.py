@@ -1090,8 +1090,8 @@ class ClaudeBalancedRouter:
         update in-memory cooldown or capability evidence, and fence the target.
         This ensures woken waiters re-read updated state. The method then
         resolves the reservation, wakes waiters, and releases the migration
-        token synchronously. Persistence and diagnostics are scheduled only
-        after it returns.
+        token synchronously. For a quota rejection the relay handles cooldown
+        persistence and incident logging before calling this method.
 
         If `remove_account` separately marked the source account removed, this
         also deletes the orphaned source pin so later requests place afresh.

@@ -32,8 +32,9 @@ The [dashboard](dashboard.md#claude-accounts) offers **Add account**,
 [**Reset**](#resetting-a-local-cooldown), and **Remove**.
 Its add flow runs the same
 `claude auth login --claudeai` capture on the gateway host and takes the
-pasted login code in the browser. Only one Claude login, from the CLI or the
-dashboard, can run on a machine at a time.
+pasted login code in the browser. Gateway processes sharing the same
+`~/.claudex` directory allow only one interactive CLI or dashboard login at a
+time. The lock does not cover `--from` imports or independent `claude` logins.
 
 Adding an account whose `(email, organization)` identity is already
 registered replaces that account's stored credentials in place after a
@@ -42,15 +43,19 @@ selection keeps working. This doubles as the re-auth flow for an account
 whose refresh token has gone stale. Non-interactive runs (piped stdin with
 `--from`) require `--yes` to confirm the replacement.
 
+Run the command for your task, not the whole block. Set `config_dir` to the
+login directory and `account_id` to an ID from `account list` where needed.
+`account use` also accepts an unambiguous registered email address.
+
 ```sh
-uv run claudex-gateway account add                 # interactive `claude` login
-uv run claudex-gateway account add --from <dir>    # import an existing login
+uv run claudex-gateway account add                       # interactive login
+uv run claudex-gateway account add --from "$config_dir"   # import an existing login
 uv run claudex-gateway account list
-uv run claudex-gateway account remove <id>         # prompts for confirmation
-uv run claudex-gateway account remove <id> --yes   # skips the confirmation prompt
-uv run claudex-gateway account use <id|email>      # set the serving pin
-uv run claudex-gateway account use off             # clear the pin without changing routing mode
-uv run claudex-gateway account use                 # show the current pin
+uv run claudex-gateway account use "$account_id"         # set the serving pin
+uv run claudex-gateway account use off                   # clear the pin, keep the routing mode
+uv run claudex-gateway account use                       # show the current pin
+uv run claudex-gateway account remove "$account_id"      # prompts for confirmation
+uv run claudex-gateway account remove "$account_id" --yes  # skips confirmation
 ```
 
 Captured credentials are stored under `~/.claudex/accounts/claude/`: one
@@ -79,22 +84,21 @@ With routing disabled, this registered account serves all passthrough traffic;
 `fallback` and `balanced` use the pool policies described below. For a request
 served by a registered account, the gateway consumes the
 client's `Authorization`/`x-api-key` headers and serves upstream with that
-account's OAuth token instead — Claude Code no longer needs a real
-Anthropic login of its own (`ANTHROPIC_AUTH_TOKEN` set to the gateway local
-token, or any placeholder when no local token is configured, is enough).
-The gateway owns the token lifecycle: access tokens are refreshed ~5
-minutes before expiry against the Claude Code token endpoint, rotated
-refresh tokens are persisted atomically before use, and a 401 triggers one
-refresh-and-retry before the error surfaces. `metadata.user_id`'s
-`account_uuid` is rewritten to the serving account so a request never names
-a different account than the one serving it.
+account's OAuth token instead. For these requests, Claude Code can use
+`ANTHROPIC_AUTH_TOKEN` set to the gateway local token, or any placeholder
+when no local token is configured. The gateway checks for expiry when it
+loads credentials, refreshes within five minutes of expiry, and persists
+rotated tokens atomically before use. A 401 triggers one refresh-and-retry.
+For Claude Code's JSON-encoded `metadata.user_id`, the gateway replaces an
+existing `account_uuid` with the serving account's UUID or removes it if
+none was captured. Other `user_id` formats pass through unchanged.
 
-The selection is the flat `claude_account.id` settings key (env override:
-`CLAUDEX_CLAUDE_ACCOUNT_ID`). `account use` manages it through the same
-channel decision table as `compact`: a confirmed running daemon is updated
-live through the `/admin/providers/claude/pool/serving` endpoint (no
-restart needed), a settings-file write is used only when no live daemon can
-be confirmed, and an ambiguous probe refuses to apply changes.
+The pin is `claude_account.id` in settings (env override:
+`CLAUDEX_CLAUDE_ACCOUNT_ID`). `account use` updates a confirmed daemon live
+through `/admin/providers/claude/pool/serving`. It writes `settings.json`
+directly if no gateway is listening or the daemon lacks that endpoint
+(`404` or `405`). In the latter case, restart the gateway for the change to
+take effect. An ambiguous probe refuses to apply changes.
 `account use off` clears the pin (`DELETE` on a running daemon) without
 unregistering the account. With no pin, `disabled` and `fallback` forward
 the client's credentials. [Balanced routing](#balanced-routing-across-the-pool)
@@ -189,12 +193,14 @@ Boundaries to know:
   counts. Other upstream errors and network failures do not trigger failover.
 - When a registered account needs a new login or still receives `401` after
   a forced refresh, the gateway tries to mark it `needs-reauth`. Accounts
-  in that state are excluded until you sign in again.
-- When every account is rate-limited, the client sees a real `429`: the last
-  upstream rejection while probing, or a synthesized one with `Retry-After`
-  once everything is already cooling (upstream is then not contacted at all).
+  in that state are excluded from fallback and balanced message routing
+  until you sign in again. Balanced token counts can still follow an
+  [existing assignment](#balanced-routing-across-the-pool).
+- When every fallback account is rate-limited, the client sees the last
+  upstream `429` while probing, or a synthesized `429` with `Retry-After`
+  if all ready accounts are already cooling and no probe is made.
 - Failover only happens before any response byte is relayed; a stream that
-  dies midway is reported in-band, as before.
+  dies midway is reported in-band.
 - Provider limits include shared account windows and model-specific windows,
   but the fallback pool's cooldown is per account: a Fable-scoped weekly limit
   cools the whole account even for requests other models could still serve.
@@ -280,10 +286,16 @@ If accounts were attempted but all failed without a real quota `429`, the
 client gets the first actionable account failure unchanged: for example,
 `503` for unavailable authentication or `401` for rejection after a token
 refresh. If no account is ready to attempt, the client gets `503`.
-Token counting follows the assignment for the request's quota family when
-one already exists, but never migrates an assignment or retries another account.
 
-Enable balanced routing like the other modes:
+**Token counting is an exception.** If the assigned account for the request's
+quota family is still in the pool, `count_tokens` tries it even when it is
+cooling down or marked `needs-reauth`. Without a matching assignment it
+selects an eligible account. It never migrates a session or retries another
+account.
+
+Enable balanced routing like the other modes. If `balanced` is already
+configured but the pool failed to start, check the recovery options below
+before sending this request: **retrying can clear stored assignments**.
 
 ```sh
 curl -X PUT http://127.0.0.1:8787/admin/providers/claude/pool/routing \
@@ -296,17 +308,26 @@ serving until then. Enabling fails with `400` when a ready account's
 captured profile has no valid account UUID; re-add that account with
 `account add`.
 
-Session assignments, cooldowns, and usage readings are stored in
-`~/.claudex/claude-account-pool/claude-account-pool-runtime.sqlite3` and
-survive a daemon restart. Switching to `disabled` or `fallback` discards the
-session assignments. If a persisted `balanced` mode cannot be restored at
-startup, the daemon still starts and logs the error, and passthrough returns
-`503` (`balanced routing is not active`). Fix the cause and retry the
-`PUT` above to activate the pool without restarting. If preparation still
-fails, the endpoint returns `400` for an invalid account profile or `503`
-for an unavailable runtime dependency, and balanced passthrough keeps
-returning `503`. You can instead switch to `disabled` or `fallback` through
-the same endpoint even while the balanced runtime is inactive.
+A daemon restart restores valid, committed session assignments, cooldowns,
+and usage readings from
+`~/.claudex/claude-account-pool/claude-account-pool-runtime.sqlite3`.
+Switching away from active balanced routing discards session assignments.
+
+If the pool cannot be restored at startup, the daemon logs the error and
+passthrough returns `503` (`balanced routing is not active`). Fix the cause,
+then choose how to recover:
+
+- **To preserve valid stored assignments**, restart with `balanced` still
+  configured. If `CLAUDEX_CLAUDE_ACCOUNT_ROUTING` is set, routing changes
+  through the endpoint return `409`; change or unset the override and restart
+  to change modes.
+- **To recover without restarting when routing is unlocked**, retry the
+  `PUT` above. This starts a fresh assignment pool: once the store opens,
+  the gateway clears stored assignments before validating account profiles.
+  Even a failed retry can therefore discard assignments. An invalid profile
+  returns `400`, an unavailable runtime dependency `503`, and a settings
+  write failure `500`. Alternatively, switch to `disabled` or `fallback`
+  through the same endpoint.
 
 While balanced routing is active, `GET /admin/providers/claude/pool/status`
 reflects the active router's cooldowns, including valid cooldowns restored after
@@ -336,8 +357,9 @@ The gateway reads its current credential without modifying or refreshing it,
 leaving the CLI as the sole token refresher and avoiding the single-use
 refresh-token race that could log one process out. The login drops out while
 its access token is expired, and a registered account with the same identity
-takes precedence. It does not appear in `account list` or the routing
-status.
+takes precedence. The local login has no entry in `account list` or the
+routing status `members` array. Its ID can appear in the poll coordinator's
+`last_fetched_account_id` diagnostic.
 
 To opt out, set `"include_local_login": false` in the policy document, for
 example `{"mode": "balanced", "include_local_login": false}`, in

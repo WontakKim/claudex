@@ -180,8 +180,9 @@ def _message_role(message: object) -> str | None:
 def _sandbox_link_targets(text: str) -> list[str]:
     """Return the ``sandbox:`` destinations of inline Markdown links in order.
 
-    Links inside code blocks and code spans are examples, not links. A
-    destination is either ``<...>`` or runs until the ``)`` that closes the
+    The scanner skips backtick spans and line-start fences with up to three
+    leading spaces, not arbitrary nested Markdown. A destination must follow
+    ``](`` immediately. It is either ``<...>`` or runs until the ``)`` that closes the
     link, allowing balanced parentheses inside it as Markdown does. An
     optional link title may follow; a destination that the link's ``)`` does
     not close is ignored.

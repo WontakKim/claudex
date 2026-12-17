@@ -160,8 +160,7 @@ def _start_background_locked(config: GatewayConfig) -> None:
         if running_version == claudex.__version__:
             print(f"claudex-gateway already running on http://{config.host}:{config.port}")
             return
-        # A daemon from a previous install survived the package update; its
-        # code (and possibly its files) are gone, so replace it.
+        # A different version may be using files that the installer replaced.
         print(
             f"claudex-gateway {running_version} is running but this launcher is "
             f"{claudex.__version__}; restarting"
@@ -246,7 +245,7 @@ def _write_daemon_record(pid: int, host: str, port: int, nonce: str) -> None:
 def _read_daemon_record() -> tuple[dict[str, Any] | None, str]:
     """Read the daemon identity record; (None, reason) when unusable.
 
-    Legacy bare-pid files and corrupt content are unusable on purpose: a pid
+    PID-only files and corrupt content are unusable on purpose: a PID
     alone cannot prove which process it belongs to, so signaling from it
     could kill an unrelated process after pid reuse."""
     record_file = paths.daemon_record_file()

@@ -155,7 +155,7 @@ def test_load_auth_cookie_expiry_accepts_a_session_cookie(tmp_path: Path) -> Non
         (None, 100.0, False),
     ],
 )
-def test_is_expired_preserves_the_plugin_rule(
+def test_only_positive_expiry_before_now_is_expired(
     expires: float | None, now: float, expected: bool
 ) -> None:
     assert session.is_expired(expires, now) is expected

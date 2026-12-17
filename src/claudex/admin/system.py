@@ -84,8 +84,7 @@ async def _handle_admin_logs(request: Request) -> JSONResponse:
 async def _handle_admin_usage(request: Request) -> JSONResponse:
     """Probe provider subscription usage for the dashboard's usage cards.
 
-    Each provider answers from its own usage endpoint with the local CLI
-    credentials (see usage.py); a failure on one side never masks the other.
+    Each provider probe reports its own usage or error in the aggregate response.
     ?provider=claude|codex|kimi|grok refreshes a single card; without it all run.
     """
     denied = _admin_guard(request)
@@ -215,7 +214,7 @@ def _get_route_backend(request: Request, provider: str) -> RouteBackend:
 
 
 async def _handle_admin_codex_models(request: Request) -> JSONResponse:
-    """Proxy the live Codex model catalog for the dashboard's model columns."""
+    """Provide Codex model suggestions for routing and compaction."""
     denied = _admin_guard(request)
     if denied is not None:
         return denied
@@ -286,9 +285,8 @@ async def _handle_admin_codex_capabilities(request: Request) -> JSONResponse:
 async def _handle_admin_grok_models(request: Request) -> JSONResponse:
     """Relay Grok's live model catalog (IDs only) for model_map authoring.
 
-    Same convenience role as the Codex/Kimi catalog endpoints: the gateway
-    never validates map targets against the list, so this only feeds the
-    dashboard's add-node suggestions.
+    The dashboard uses catalog IDs as suggestions for routing and compaction,
+    not as an allowlist.
     """
     denied = _admin_guard(request)
     if denied is not None:
@@ -372,10 +370,8 @@ async def _handle_admin_custom_models(request: Request) -> JSONResponse:
 async def _handle_admin_kimi_models(request: Request) -> JSONResponse:
     """Relay Kimi's live model catalog verbatim for model_map authoring.
 
-    The gateway never validates map targets against a model list — values
-    after the kimi: prefix bypass untouched so newly released models work
-    without a gateway update. This endpoint only exists as a convenience
-    source of valid IDs (and future dashboard presets).
+    Kimi model IDs are suggestions for routing and compaction. Unlisted
+    models can be entered manually.
     """
     denied = _admin_guard(request)
     if denied is not None:
@@ -561,10 +557,10 @@ async def _probe_anthropic_route(
 
 
 async def _handle_admin_connection_test(request: Request) -> JSONResponse:
-    """Send one minimal request through the gateway to verify a target model id.
+    """Probe a provider-prefixed model target.
 
-    The result — success or failure — is always a 200 with the outcome in the
-    body; non-200 responses are reserved for invalid test requests themselves.
+    Handled probe outcomes use HTTP 200 with `ok` in the body. Admin guard,
+    validation, and provider binding failures return HTTP errors directly.
     """
     denied = _admin_guard(request) or _require_json_content_type(request)
     if denied is not None:

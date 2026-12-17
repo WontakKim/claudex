@@ -835,13 +835,13 @@ def test_main_test_module_imports_without_sigkill(monkeypatch: pytest.MonkeyPatc
     runpy.run_path(str(Path(__file__).resolve()))
 
 
-def test_start_refuses_restart_with_legacy_pid_record(tmp_path: Path) -> None:
+def test_start_refuses_restart_with_pid_only_record(tmp_path: Path) -> None:
     port = _free_port()
     env = _gateway_env(tmp_path, port)
     fake = _spawn_fake_server(port, {"hello": "claudex-gateway"})
     runtime_dir = tmp_path / ".claudex"
     runtime_dir.mkdir(parents=True)
-    # A pre-0.4 install recorded a bare pid, which cannot be verified.
+    # A PID alone cannot establish that the listener owns the recorded process.
     _record_file(tmp_path).write_text(f"{fake.pid}\n", encoding="utf-8")
     try:
         result = _run_cli(env)
@@ -901,7 +901,7 @@ def test_stop_refuses_a_live_pid_without_a_gateway(tmp_path: Path) -> None:
         sleeper.wait()
 
 
-def test_stop_refuses_a_legacy_integer_record(tmp_path: Path) -> None:
+def test_stop_refuses_a_pid_only_record(tmp_path: Path) -> None:
     sleeper = _spawn_sleeper()
     runtime_dir = tmp_path / ".claudex"
     runtime_dir.mkdir(parents=True)
@@ -1179,7 +1179,7 @@ def test_probe_endpoint_treats_a_corrupt_record_as_absent(
     record_file = tmp_path / "gateway.pid"
     monkeypatch.setattr(paths, "daemon_record_file", lambda: record_file)
     record_file.parent.mkdir(parents=True, exist_ok=True)
-    record_file.write_text("42\n", encoding="utf-8")  # legacy bare-pid record
+    record_file.write_text("42\n", encoding="utf-8")
     config = GatewayConfig(host="127.0.0.1", port=8787, settings_file=tmp_path / "settings.json")
 
     assert admin_client._probe_endpoint(config) == ("127.0.0.1", 8787)
