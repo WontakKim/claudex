@@ -58,7 +58,8 @@ provide provider CRUD. Restart the daemon after changing a provider definition.
 `CLAUDEX_CUSTOM_PROVIDERS` accepts the same `custom_providers` object as
 JSON-encoded text and, when set, replaces the `settings.json` value.
 `CLAUDEX_CUSTOM_PROVIDERS=''` disables all custom providers. Startup fails if
-`model_map` or `model_policies` still references a disabled provider.
+`model_map`, `model_policies`, or `compaction.model` still references a
+disabled provider.
 
 ## OpenAI-compatible schema
 
@@ -220,11 +221,12 @@ in `input`.
 
 **Validation and loading.** Reasoning settings are invalid for built-in and
 `anthropic_compatible` providers. Unknown fields or providers, empty policy or
-reasoning objects, `null`, malformed targets or regexes, and duplicate exact
-targets after trimming whitespace around the provider and model ID stop
-startup. Model IDs are not checked against a live catalog. The optional
-`CLAUDEX_MODEL_POLICIES` environment variable replaces the whole ordered object
-with JSON text; an empty string clears it. Restart to apply changes.
+reasoning objects, `null`, and malformed targets or regexes stop startup.
+Startup also fails if two distinct exact keys name the same target after
+trimming whitespace around the provider and model ID. Model IDs are not
+checked against a live catalog. The optional `CLAUDEX_MODEL_POLICIES`
+environment variable replaces the whole ordered object with JSON text; an
+empty string clears it. Restart to apply changes.
 
 ## Anthropic-compatible schema
 

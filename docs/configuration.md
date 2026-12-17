@@ -82,8 +82,11 @@ would override the persisted value at the next start.
 entry must specify at least one of these fields:
 
 - `context_window`: a positive integer in tokens. Only exact targets with a
-  built-in route prefix or registered custom provider are valid. On Responses
-  routes this value takes precedence over the provider's catalog window.
+  built-in route prefix or registered custom provider are valid. On mapped
+  Responses routes, this overrides the catalog window for overflow reporting
+  and for deciding whether to reroute a compaction request. The gateway does
+  not look up a window for Messages backends, connection probes, or the
+  compaction reroute destination.
 - `reasoning`: only for custom `openai_compatible` Responses providers.
   Specify `effort_map`, `summary`, or both. An exact target can also have a
   `context_window`. A `^`-prefixed regex selector can set only `reasoning`.
