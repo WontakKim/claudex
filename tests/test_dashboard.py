@@ -1,4 +1,4 @@
-"""Regression tests for dashboard assets, route parsing, and product language."""
+"""Dashboard asset, interaction, route parsing, and product language tests."""
 
 import json
 from html import unescape
@@ -122,7 +122,7 @@ def test_account_cooldown_scope_is_visible_without_blocking_other_families(
     assert "Fable" in family["detail"]
     assert "Other model families are not blocked by this cooldown." in family["detail"]
     assert "Ready for routing" not in family["badge"]
-    for scope in ("account", "legacy"):
+    for scope in ("account", "unspecified"):
         assert "Cooldown until" in states[scope]["badge"]
         assert "All model families" in states[scope]["detail"]
         assert "Other model families are not blocked" not in states[scope]["detail"]
@@ -134,7 +134,7 @@ def test_account_cooldown_notice_offers_a_local_only_reset(
     dashboard_runtime_result: dict[str, Any],
 ) -> None:
     states = dashboard_runtime_result["accountCooldownScopes"]
-    for scope in ("account", "family", "legacy"):
+    for scope in ("account", "family", "unspecified"):
         detail = states[scope]["detail"]
         assert re.search(r'<button[^>]*data-act="reset-cooldown"[^>]*>Reset</button>', detail)
         assert "local execution cooldowns" in detail
@@ -176,9 +176,57 @@ def test_cooldown_reset_errors_are_visible_and_retryable(
     assert state["toast"]["role"] == "alert"
     assert state["routing"]["copy-account"]["routing_state"] == "cooldown"
     assert len(state["requests"]) == (2 if outcome == "status-error" else 1)
+    assert state["retry"] == state["requests"][0] == {
+        "url": "/admin/providers/claude/accounts/copy-account/cooldown", "options": {"method": "DELETE"},
+    }
     if outcome == "http-error":
         assert "<storage unavailable>" not in state["toast"]["html"]
         assert "<storage unavailable>" in unescape(state["toast"]["html"])
+
+
+def test_serving_pin_actions_set_clear_and_lock_on_conflict(
+    dashboard_runtime_result: dict[str, Any],
+) -> None:
+    pinned, cleared, conflict = dashboard_runtime_result["servingActions"]
+    endpoint = "/admin/providers/claude/pool/serving"
+    for state in (pinned, conflict):
+        request, = state["requests"]
+        assert request["url"] == endpoint
+        assert request["options"]["method"] == "PUT"
+        assert request["options"]["headers"]["Content-Type"] == "application/json"
+        assert json.loads(request["options"]["body"]) == {"account_id": "copy-account"}
+    assert cleared["requests"] == [{"url": endpoint, "options": {"method": "DELETE"}}]
+    assert "Serving pin set" in pinned["row"]
+    assert "Serving pin set" not in cleared["row"]
+    assert "Serving pin set" not in conflict["row"]
+    for state in (pinned, cleared):
+        assert not state["locked"] and not state["disabled"]
+    assert conflict["locked"] and conflict["disabled"]
+
+
+@pytest.mark.parametrize("action", ["cancel", "decline", "replace"])
+def test_login_modal_actions_address_the_active_attempt(
+    dashboard_runtime_result: dict[str, Any], action: str,
+) -> None:
+    state = dashboard_runtime_result["loginActions"][action]
+    start, poll, command = state["requests"]
+    endpoint = "/admin/providers/claude/login"
+    assert start["url"] == poll["url"] == endpoint
+    assert start["options"]["method"] == "POST"
+    assert start["options"]["headers"]["Content-Type"] == "application/json"
+    assert json.loads(start["options"]["body"]) == {}
+    assert poll["options"].get("method", "GET") == "GET"
+    for request in (poll, command):
+        assert request["options"]["headers"]["X-Login-Attempt"] == "active-attempt"
+    if action == "replace":
+        assert command["url"] == endpoint + "/replace"
+        assert command["options"]["method"] == "POST"
+        assert command["options"]["headers"]["Content-Type"] == "application/json"
+        assert json.loads(command["options"]["body"]) == {"existing_account_id": "copy-account"}
+    else:
+        assert command["url"] == endpoint
+        assert command["options"]["method"] == "DELETE"
+        assert "Cancelling" in state["body"]
 
 
 def test_dashboard_html_references_only_external_assets_at_document_end() -> None:
@@ -490,7 +538,9 @@ def test_picker_runtime_blocks_ime_and_tab_commits(
     assert dashboard_runtime_result["picker"]["ime"] == {
         "composingBlocked": True,
         "isComposingBlocked": True,
+        "imeKeyBlocked": True,
         "tabNeverAdds": True,
+        "committedAfterComposition": [f'{dashboard_runtime_result["names"]["configuredName"]}:manual-ime'],
     }
 
 
@@ -536,36 +586,14 @@ def test_picker_runtime_discard_restores_live_map_and_drops_staging(
     }
 
 
-def test_quick_add_gestures_target_blank_board_only() -> None:
-    # Creation gestures live on the board itself: double-click and
-    # right-click only on blank canvas (board or wire backdrop), and the
-    # keyboard shortcut only while the board itself is focused.
-    assert 'board.addEventListener("dblclick"' in DASHBOARD_JAVASCRIPT
-    assert 'board.addEventListener("contextmenu"' in DASHBOARD_JAVASCRIPT
-    assert 'board.addEventListener("keydown"' in DASHBOARD_JAVASCRIPT
-    dblclick_section = javascript_section(
-        'board.addEventListener("dblclick"', 'board.addEventListener("contextmenu"'
-    )
-    contextmenu_section = javascript_section(
-        'board.addEventListener("contextmenu"', 'board.addEventListener("keydown"'
-    )
-    shortcut_section = javascript_section(
-        'board.addEventListener("keydown"', "function graphY("
-    )
-    for section in (dblclick_section, contextmenu_section):
-        assert "blankBoard(ev)" in section
-    assert "ev.preventDefault()" in contextmenu_section
-    assert "ev.target!==board" in shortcut_section
-    assert 'ev.key!=="A"&&ev.key!=="a"' in shortcut_section
-    assert "ev.keyCode===229" in shortcut_section
-    # Non-primary pointer starts never pan, drag a wire, or move a node:
-    # the right button is reserved for the blank-canvas context menu.
-    pointerdown_section = javascript_section(
-        'board.addEventListener("pointerdown"', 'document.addEventListener("pointermove"'
-    )
-    # The guard sits at the very top of the handler, before any pan/drag branch.
-    assert pointerdown_section.startswith(',function(ev){')
-    assert "if(ev.button!==0)return;" in pointerdown_section[:200]
+def test_quick_add_shortcut_requires_shift_a_on_the_focused_board(
+    dashboard_runtime_result: dict[str, Any],
+) -> None:
+    shortcuts = dashboard_runtime_result["picker"]["shortcuts"]
+    for case in ("lowercase", "uppercase"):
+        assert shortcuts[case] == {"opened": True, "prevented": True}
+    for case in ("plain", "ctrl", "meta", "alt", "composing", "ime", "otherKey", "descendant"):
+        assert shortcuts[case] == {"opened": False, "prevented": False}
 
 
 def test_quick_add_geometry_keeps_distinct_eight_pixel_values() -> None:
@@ -639,8 +667,7 @@ def test_boot_reports_codex_catalog_failure_without_inventing_suggestions(
 
 
 def test_quick_add_keeps_credentials_and_catalogs_on_existing_channels() -> None:
-    # The picker reuses the live CATALOG/jfetch closure: no new endpoints and
-    # no hardcoded model snapshot may ride along with the new surface.
+    # The picker uses live catalogs and does not issue its own admin requests.
     assert "CATALOG={codex:[],kimi:[],grok:[]}" in DASHBOARD_JAVASCRIPT
     assert "gpt-5" not in DASHBOARD_JAVASCRIPT
     picker_section = javascript_section(
@@ -1492,7 +1519,7 @@ def test_common_connection_test_recovers_local_auth_on_the_shared_channel(
     assert "response.model: auth-model" in row["after"]["toast"]
 
 
-def test_router_lifecycle_loads_and_saves_only_surviving_resources(
+def test_router_boot_and_saves_do_not_fetch_capabilities_or_run_inference(
     dashboard_runtime_result: dict[str, Any],
 ) -> None:
     states = dashboard_runtime_result["routerLifecycleStates"]
@@ -2169,11 +2196,11 @@ def test_compaction_registered_target_events_and_save_contract(
     assert row["unknown"]["input"] == "Preserve:Case"
     assert row["unknown"]["disabled"] is True
     assert "not registered" in row["unknown"]["hint"]
-    assert row["legacy"]["provider"] == "claude"
-    assert row["legacy"]["input"] == "vendor:Legacy"
-    assert row["legacy"]["disabled"] is True
-    assert "Select the intended provider explicitly" in row["legacy"]["hint"]
-    assert row["unknownRequestCount"] == row["legacyRequestCount"] == row["lockedRequestCount"]
+    assert row["invalidClaude"]["provider"] == "claude"
+    assert row["invalidClaude"]["input"] == "vendor:Model"
+    assert row["invalidClaude"]["disabled"] is True
+    assert "Select the intended provider explicitly" in row["invalidClaude"]["hint"]
+    assert row["unknownRequestCount"] == row["invalidClaudeRequestCount"] == row["lockedRequestCount"]
     assert row["locked"]["providerDisabled"] is True
     assert row["final"]["live"] == "vendor:Locked"
 

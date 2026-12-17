@@ -312,13 +312,25 @@ function requireQuickAddElements(document) {
     "picker-state", "model-options", "picker-close",
   ]) {
     if (!document.getElementById(elementId)) {
-      throw new Error(`missing approved quick-add element #${elementId}`);
+      throw new Error(`missing quick-add element #${elementId}`);
     }
   }
 }
 
 function optionId(element) {
   return element.children[0] ? element.children[0].textContent : "";
+}
+
+// FakeElement stores HTML strings. Expose only buttons present in the rendered markup
+// and forward their clicks to the production listener on the containing element.
+function actionButton(container, markup, attribute, action) {
+  const tag = (markup.match(/<button\b[^>]*>/g) || []).find(tag => tag.includes(`${attribute}="${action}"`));
+  if (!tag) throw new Error(`Missing rendered button ${attribute}=${action}`);
+  const button = container.ownerDocument.createElement("button");
+  button.setAttribute(attribute, action);
+  button.disabled = /\sdisabled\b/.test(tag);
+  button.parentNode = container;
+  return button;
 }
 
 function statusText(document, name) {
@@ -383,7 +395,7 @@ async function main() {
 
   let source = fs.readFileSync(javascriptPath, "utf8");
   if (!/boot\(\);\s*$/.test(source)) {
-    throw new Error("dashboard JavaScript no longer ends with boot();");
+    throw new Error("expected dashboard startup call boot(); at the end of the script");
   }
   source = source.replace(/boot\(\);\s*$/, "");
   vm.runInContext(source, context, {filename: javascriptPath});
@@ -516,11 +528,8 @@ async function main() {
     stateHidden: pickerState.hidden,
   };
 
-  // Bottom-anchor regression: the browser paints a fractional box height
-  // (248.5) while offsetHeight reports the rounded integer (249). Anchoring
-  // on the rounded integer compounds rounding into a wider-than-contract
-  // gap; placement must use the actual layout box. The stub reports the
-  // painted rect from the assigned style, as a real layout engine would.
+  // A 248.5px layout box reports offsetHeight 249. Using that rounded
+  // height for placement would turn the 8px gap into 8.5px.
   modelPicker.offsetWidth = 713;
   modelPicker.offsetHeight = 249;
   modelPicker.getBoundingClientRect = () => {
@@ -622,19 +631,24 @@ async function main() {
   const afterDuplicate = context.addedTargets.slice();
   const duplicateStaysOpen = !modelPicker.hidden;
 
-  modelQuery.value = "manual-ime";
+  const noCommit = () => !modelPicker.hidden && context.addedTargets.length === afterDuplicate.length;
   modelQuery.dispatchEvent({type: "compositionstart", bubbles: true});
+  modelQuery.value = "manual-ime";
+  modelQuery.dispatchEvent({type: "input", bubbles: true});
   modelQuery.dispatchEvent({type: "keydown", key: "Enter", bubbles: true});
-  const composingBlocked = context.addedTargets.length === afterDuplicate.length;
+  const composingBlocked = noCommit();
   modelQuery.dispatchEvent({type: "compositionend", bubbles: true});
   modelQuery.dispatchEvent({type: "keydown", key: "Enter", isComposing: true});
-  const isComposingBlocked = context.addedTargets.length === afterDuplicate.length;
-  modelQuery.value = "manual-tab";
-  modelQuery.dispatchEvent({type: "input", bubbles: true});
+  const isComposingBlocked = noCommit();
+  modelQuery.dispatchEvent({type: "keydown", key: "Enter", keyCode: 229});
+  const imeKeyBlocked = noCommit();
   modelQuery.dispatchEvent({type: "keydown", key: "Tab", bubbles: true});
-  const tabNeverAdds = context.addedTargets.length === afterDuplicate.length;
+  const tabNeverAdds = noCommit();
+  modelQuery.dispatchEvent({type: "keydown", key: "Enter"});
+  const committedAfterComposition = context.addedTargets.slice(afterDuplicate.length);
 
   // Arrow navigation moves the active suggestion and Enter commits it.
+  nodeAddButton.click();
   providerSelect.value = connectedName;
   providerSelect.dispatchEvent({type: "change", bubbles: true});
   modelQuery.dispatchEvent({type: "keydown", key: "ArrowDown", bubbles: true});
@@ -684,6 +698,19 @@ async function main() {
   }
   context.pan = {x: 0, y: 0};
   context.zoom = 1;
+
+  const shortcuts = {};
+  for (const [name, keys] of Object.entries({
+    plain: {shiftKey: false}, ctrl: {ctrlKey: true}, meta: {metaKey: true}, alt: {altKey: true},
+    composing: {isComposing: true}, ime: {keyCode: 229}, otherKey: {key: "B"},
+    descendant: {target: nodeAddButton}, lowercase: {key: "a"}, uppercase: {key: "A"},
+  })) {
+    const event = {type: "keydown", key: "A", shiftKey: true, target: boardEl, ...keys};
+    event.target.focus();
+    boardEl.dispatchEvent(event);
+    shortcuts[name] = {opened: !modelPicker.hidden, prevented: event.defaultPrevented};
+    if (!modelPicker.hidden) pickerClose.click();
+  }
 
   // Right-button pointer starts never begin a pan.
   context.panning = null;
@@ -1316,11 +1343,11 @@ async function main() {
   }
   delete feedbackContext.ACCT.usage[account.id];
   const accountCooldownScopes = {};
-  for (const scope of ["account", "family", "legacy", "ready"]) {
+  for (const scope of ["account", "family", "unspecified", "ready"]) {
     feedbackContext.ACCT.routing[account.id] = scope === "ready"
       ? {routing_state: "ready"}
       : {routing_state: "cooldown", cooldown_until: 1800000000000,
-        ...(scope === "legacy" ? {} : {cooldown_scope: scope}),
+        ...(scope === "unspecified" ? {} : {cooldown_scope: scope}),
         ...(scope === "family" ? {model_family: "fable"} : {})};
     accountCooldownScopes[scope] = {
       badge: feedbackContext.routingBadgeHtml(account.id),
@@ -1332,12 +1359,14 @@ async function main() {
   feedbackContext.ACCT.open = {[account.id]: true, other: true};
   feedbackContext.ACCT.usage = {[account.id]: {status: "ok", updated_at: 123}, other: {status: "ok", updated_at: 456}};
   const resetPreserved = JSON.stringify({rows: feedbackContext.ACCT.rows, open: feedbackContext.ACCT.open, usage: feedbackContext.ACCT.usage});
-  const resetList = feedbackDocument.getElementById("acct-list");
-  const clickReset = () => {
-    const button = feedbackDocument.createElement("button");
-    button.dataset.act = "reset-cooldown";
-    button.closest = (selector) => selector === ".adetail" ? {getAttribute: () => account.id} : null;
-    resetList.dispatchEvent({type: "click", target: {closest: () => button}});
+  const accountList = feedbackDocument.getElementById("acct-list");
+  const renderedRow = id => accountList.innerHTML.split(/(?=<div class="arow\b)/)
+    .find(row => row.includes(`data-for="${id}"`));
+  const accountButton = action => {
+    const button = actionButton(accountList, renderedRow(account.id), "data-act", action);
+    const detail = {getAttribute: name => name === "data-for" ? account.id : null};
+    button.closest = selector => selector === "button" ? button : selector === ".adetail" ? detail : null;
+    return button;
   };
   const cooled = {account_id: account.id, routing_state: "cooldown", cooldown_scope: "account", cooldown_until: 1800000000000};
   const otherCooled = {account_id: "other", routing_state: "cooldown", cooldown_scope: "family", model_family: "fable", cooldown_until: 1800000000000};
@@ -1353,11 +1382,12 @@ async function main() {
         : {ok: true, status: 200, body: {members: [outcome === "ready-success"
           ? {account_id: account.id, routing_state: "ready"} : cooled, otherCooled]}});
     };
-    clickReset();
     feedbackContext.renderAcctList();
-    const pendingHtml = feedbackContext.acctDetailHtml(account, false);
-    const otherHtml = feedbackContext.acctDetailHtml(feedbackContext.ACCT.rows[1], false);
-    clickReset();
+    accountButton("reset-cooldown").click();
+    const pendingHtml = renderedRow(account.id);
+    const otherHtml = renderedRow("other");
+    // Force a second event past the native disabled state to check request ownership.
+    accountButton("reset-cooldown").dispatchEvent({type: "click", bubbles: true});
     const requestsWhilePending = resetRequests.length;
     if (outcome === "network-error" && resetRequests.length) pendingReset.reject(new Error("reset response lost"));
     else pendingReset.resolve(outcome === "http-error"
@@ -1365,10 +1395,53 @@ async function main() {
       : {ok: true, status: 204, body: null});
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
-    cooldownReset[outcome] = {requests: resetRequests, requestsWhilePending, pendingHtml, otherHtml,
-      settledHtml: feedbackContext.acctDetailHtml(account, false), toast: captureToast(),
-      routing: feedbackContext.ACCT.routing,
+    cooldownReset[outcome] = {requests: resetRequests.slice(), requestsWhilePending, pendingHtml, otherHtml,
+      settledHtml: renderedRow(account.id), toast: captureToast(),
+      routing: {...feedbackContext.ACCT.routing},
       preserved: resetPreserved === JSON.stringify({rows: feedbackContext.ACCT.rows, open: feedbackContext.ACCT.open, usage: feedbackContext.ACCT.usage})};
+    if (outcome.endsWith("error")) {
+      const beforeRetry = resetRequests.length;
+      accountButton("reset-cooldown").click();
+      await new Promise(resolve => setImmediate(resolve));
+      cooldownReset[outcome].retry = resetRequests[beforeRetry];
+    }
+  }
+
+  const servingActions = [];
+  feedbackContext.ACCT.routing = {};
+  feedbackContext.renderAcctList();
+  for (const action of ["serve", "unserve", "locked"]) {
+    const requests = [];
+    feedbackContext.jfetch = async (url, options) => {
+      requests.push({url, options});
+      if (action === "locked") return {ok: false, status: 409, body: {error: {message: "locked"}}};
+      return {ok: true, body: {account_id: action === "serve" ? account.id : null, env_locked: false}};
+    };
+    accountButton(action === "unserve" ? "unserve" : "serve").click();
+    await new Promise(resolve => setImmediate(resolve));
+    servingActions.push({requests, row: renderedRow(account.id),
+      locked: feedbackDocument.getElementById("scard-accounts").classList.contains("locked"),
+      disabled: accountButton(action === "serve" ? "unserve" : "serve").disabled});
+  }
+
+  const loginActions = {};
+  for (const action of ["cancel", "decline", "replace"]) {
+    const requests = [];
+    feedbackContext.jfetch = async (url, options) => {
+      requests.push({url, options: options || null});
+      if (requests.length === 1) return {ok: true, status: 201, body: {attempt_id: "active-attempt"}};
+      if (requests.length === 2) return {ok: true, body: action === "cancel"
+        ? {status: "awaiting-browser"}
+        : {status: "awaiting-replace", email: account.email, existing_account_id: account.id}};
+      return {ok: true, body: {}};
+    };
+    feedbackDocument.getElementById("btn-add-account").click();
+    await new Promise(resolve => setImmediate(resolve));
+    actionButton(feedbackDocument.getElementById("login-modal"),
+      feedbackDocument.getElementById("login-modal-actions").innerHTML, "data-lact", action).click();
+    await new Promise(resolve => setImmediate(resolve));
+    loginActions[action] = {requests, body: feedbackDocument.getElementById("login-modal-body").innerHTML};
+    feedbackContext.closeLoginModal();
   }
   feedbackContext.renderUsageProvider("codex", {status: "ok", session: {used_percent: 5, window_minutes: 60}});
   const unknownDurationUsage = feedbackDocument.getElementById("usage-body-codex").innerHTML;
@@ -2309,10 +2382,10 @@ async function main() {
     const unknown = snapshot();
     button.click();
     const unknownRequestCount = requests.length;
-    targetContext.renderCompactionState({model: "claude:vendor:Legacy", env_locked: false, last_reroute: null});
-    const legacy = snapshot();
+    targetContext.renderCompactionState({model: "claude:vendor:Model", env_locked: false, last_reroute: null});
+    const invalidClaude = snapshot();
     button.click();
-    const legacyRequestCount = requests.length;
+    const invalidClaudeRequestCount = requests.length;
     targetContext.renderCompactionState({model: "vendor:Locked", env_locked: true, last_reroute: null});
     const locked = snapshot();
     button.disabled = false;
@@ -2320,8 +2393,8 @@ async function main() {
     const lockedRequestCount = requests.length;
     if (catalog === "delayed") { catalogResponse.resolve({ok: true, body: {models: [{id: "suggestion"}]}}); await flush(); }
     compactionTargetStates.push({catalog, catalogChoices, manualChoices, reservedModelChoices, beforeMetadata, afterMetadata, afterCatalog, metadataRequests, beforeApplyRequests,
-      selected, pending, pendingRequests, saved, failures, disabledDraft, disableRequest, native, unknown, legacy, locked,
-      unknownRequestCount, legacyRequestCount, lockedRequestCount, final: snapshot()});
+      selected, pending, pendingRequests, saved, failures, disabledDraft, disableRequest, native, unknown, invalidClaude, locked,
+      unknownRequestCount, invalidClaudeRequestCount, lockedRequestCount, final: snapshot()});
   }
 
   const lockableSaveStates = [];
@@ -2512,6 +2585,8 @@ async function main() {
       accountCooldownScopes,
       accountUsageStates,
       cooldownReset,
+      servingActions,
+      loginActions,
       bulkUsage,
       usageRendering,
       gptProConcurrencyStates,
@@ -2541,11 +2616,8 @@ async function main() {
           rightButtonNoPan,
           leftButtonPan,
         },
-        ime: {
-          composingBlocked,
-          isComposingBlocked,
-          tabNeverAdds,
-        },
+        shortcuts,
+        ime: {composingBlocked, isComposingBlocked, imeKeyBlocked, tabNeverAdds, committedAfterComposition},
         arrows: {
           activeDescendant: arrowActiveDescendant,
           commitTarget: arrowCommitTarget,
