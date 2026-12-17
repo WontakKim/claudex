@@ -137,13 +137,10 @@ def derive_session_key(body: dict[str, Any], seed: bytes, family: str) -> Sessio
 
 
 def hrw_unit_interval(seed: bytes, session_key_digest: bytes, account_id: str) -> float:
-    """Map (seed, session_key_digest, account_id) onto the open interval (0, 1).
+    """Derive a deterministic sample for the weighted HRW score.
 
-    Highest-Random-Weight sampling routes a session to the account with the
-    largest sample. The deterministic mapping needs no stored state to keep a
-    session pinned to the same account across runs. `mac`'s high 53 bits give
-    the full double-precision mantissa worth
-    of entropy, offset by 0.5 so the interval stays strictly open.
+    The half-step offset keeps the sample positive for `log`. At the largest
+    53-bit value, double-precision rounding can yield 1.0 and a zero score.
     """
     mac = _hmac_sha256(
         seed,

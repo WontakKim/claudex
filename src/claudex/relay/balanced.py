@@ -880,10 +880,8 @@ async def _serve_balanced_pinned_message(
                     await router.await_pin_durability(digest)
 
             def _on_relay_complete(*, _attempt_id: str | None = attempt_id) -> None:
-                # M(target) stays incremented for the whole streamed response; this
-                # only releases the migration token once the stream terminates. A
-                # no-op if `commit_at_headers` above never ran (not a migration leg)
-                # or already resolved (or failed to resolve, e.g. cas_lost).
+                # Even when headers resolved the reservation, the migration token
+                # counts toward M(target) until the stream terminates.
                 if _attempt_id is not None:
                     router.resolve_migration_owner_terminal(
                         digest, attempt_id=_attempt_id, outcome="terminal_failure"
@@ -1024,10 +1022,11 @@ async def _serve_balanced_count_tokens(
 ) -> Response:
     """Serve token counting without mutating balanced-routing state.
 
-    Follow an existing pin without refreshing `last_seen`; otherwise use
-    stateless-digest placement. This path never creates a pin, reservation,
-    cooldown, or capability evidence, and never retries across accounts
-    (`rate_limit_failover=False`).
+    A pin whose account is still present is followed without checking
+    readiness or cooldowns or refreshing `last_seen`. Otherwise the picker
+    uses the session's scoring digest, or a stateless digest if unpinnable.
+    No pin, reservation, cooldown or capability evidence is created, and
+    token counting never retries across accounts.
     """
     try:
         extracted_session = extract_session_uuid(

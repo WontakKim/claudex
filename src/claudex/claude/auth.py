@@ -2,20 +2,18 @@
 
 The gateway serves Anthropic passthrough traffic with a registered account's
 OAuth tokens. Each manager owns one account directory produced by
-`claude_accounts.add_account`::
+`claudex.claude.accounts.add_account`::
 
     accounts/claude/<id>/
     ├── credentials.json      # {"claudeAiOauth": {...}} — the captured
     │                         #   Claude Code credentials file, mode 0600
     └── oauth-account.json    # the .claude.json oauthAccount block
 
-Expired access tokens are refreshed against the same token endpoint and
-client id Claude Code itself uses (verified from the Claude Code 2.1.224
-bundle): a JSON POST of `grant_type=refresh_token` with the stored scopes,
-answered with `access_token`/`refresh_token`/`expires_in`. The rotated
-refresh token is persisted atomically before the new access token is ever
-returned to a caller — refresh tokens are single-use, so a crash between
-rotation and persistence must lose the *new* token, never the recorded one.
+The refresh request is a JSON POST to the Claude Code token endpoint with
+`grant_type=refresh_token`, the client id and any stored scopes. The gateway
+persists rotated credentials atomically before returning the access token.
+Refresh tokens are single-use: a crash after rotation but before persistence
+can leave the stored token unusable.
 
 The per-manager asyncio lock coalesces refreshes. Coherent credential/profile
 reads and refresh publication share registry.lock with reauthentication;
@@ -72,9 +70,8 @@ class ClaudeAccountReauthRequiredError(ClaudeAccountAuthError):
 @dataclass(frozen=True)
 class ClaudeAccountCredentials:
     access_token: str
-    # The Anthropic account uuid from oauth-account.json, used to rewrite
-    # `metadata.user_id` so a request never names a different account than
-    # the one serving it. None when the capture did not record it.
+    # The relay removes an embedded Claude Code account UUID when the
+    # serving profile supplies no replacement.
     account_uuid: str | None
     credential_generation: CredentialGeneration | None = field(default=None, repr=False)
 

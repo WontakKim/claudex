@@ -3,10 +3,9 @@
 The CLI's `capture_interactive` needs a TTY and inherited stdio; a dashboard
 login runs the same `claude auth login --claudeai` capture with piped stdio
 instead, driven by HTTP-shaped commands (status poll, code paste, replace
-confirmation, cancel). This module owns that state machine; the temp-dir
-mint/cleanup, scoped-Keychain capture, identity resolution, and process-group
-teardown semantics are claude_capture's, imported directly so the two flows
-can never drift (same-package reuse, mirrored by the test suite).
+confirmation, cancel). Both flows share temporary directory management,
+scoped Keychain capture and identity resolution. The dashboard tears down
+the login process group asynchronously.
 
 With piped stdio, claude 2.1.224 prints the authorize URL to stdout in an
 OSC-8 hyperlink and immediately prompts for a code. Only a zero exit status
@@ -419,8 +418,7 @@ class ClaudeLoginSession:
         self._expires_at = None
 
     def _warn_if_legacy_login_changed(self, keychain: Any, baseline: object) -> None:
-        """Daemon analog of claude_capture's stderr warning: log it instead,
-        so it lands in the dashboard's Logs tab. Read-only and best-effort."""
+        """Log a best-effort legacy sign-in change warning for the dashboard."""
         if baseline is LEGACY_STATE_UNAVAILABLE:
             return
         current = read_legacy_login_fingerprint(keychain)
@@ -456,9 +454,8 @@ def _find_registered_account_id(email: str, organization_uuid: str | None) -> st
 async def _terminate_process_group_async(
     pgid: int, process: asyncio.subprocess.Process
 ) -> None:
-    """SIGTERM the group, wait out the grace keyed on group extinction, then
-    SIGKILL — the async mirror of claude_capture._terminate_process_group.
-    The leader is always reaped."""
+    """Wait for the whole group after SIGTERM, not just its leader: surviving
+    descendants still require SIGKILL after the grace period."""
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:

@@ -29,28 +29,15 @@ BalancedRuntimeStatus = Literal["disabled", "acquiring", "active", "draining"]
 
 
 class BalancedPrepareError(RuntimeError):
-    """Raised by `ClaudeBalancedRuntime.prepare_and_publish` when the runtime cannot be
-    safely readied because a ready account has no valid profile fingerprint. The
-    caller (server.py's PUT routing handler) reports this to the admin client;
-    preparation is always torn down first, so the previous routing mode is left
-    untouched.
-    """
+    """A ready account lacks a valid profile fingerprint, preventing activation."""
 
 
 class ClaudeBalancedRuntime:
     """Owns balanced routing's whole process-lifetime state machine.
 
-    `status` gates every dispatch (`server._passthrough_with_claude_balanced`):
-    "disabled" (no runtime — balanced traffic fails closed), "acquiring" (an enable is
-    being prepared — the OLD mode still serves, since `claude_account.routing` itself
-    hasn't flipped to "balanced" yet), "active" (`store`/`router` are live and
-    `begin_request` admits new dispatch slots), "draining" (an intentional exit or
-    process shutdown is underway — no new slot is admitted, in-flight ones are
-    awaited). A request arriving mid-transition awaits `wait_for_transition`
-    before re-reading the published routing mode and dispatching under it. The
-    transition event is cleared for the whole
-    "acquiring"/"draining" window and only set once the new state is fully published,
-    so a woken waiter never observes a stale mode.
+    Only "active" admits balanced requests. During "acquiring" or "draining",
+    balanced dispatch waits for the transition and re-reads the published mode.
+    If that mode is balanced but the runtime is "disabled", dispatch fails closed.
 
     The server layer supplies `persist` and `publish` hooks so this class can
     enforce the ordering its two distinct lifecycle operations require without
@@ -72,21 +59,14 @@ class ClaudeBalancedRuntime:
         self.epoch_id: str | None = None
         self.epoch_seed: bytes = b""
         self.router: ClaudeBalancedRouter | None = None
-        # The usage poll coordinator exists only while this runtime is active;
-        # it is `None` in "disabled", "acquiring", or "draining",
-        # and also `None` in "active" when `prepare_and_publish` was called
-        # without a `usage_cache` (every direct, non-HTTP caller keeps this
-        # optional; server.py's real routing handler always supplies one).
+        # When a usage cache is supplied, polling continues during the drain
+        # until shutdown or committed mode exit stops the driver.
         self.usage_poll_coordinator: ClaudeUsagePollCoordinator | None = None
         self.ambient_usage_poll_supplier: (
             Callable[[Sequence[AccountRecord]], UsagePollAccount | None] | None
         ) = None
 
         self._store: ClaudePoolRuntimeStateStore | None = None
-        # The background driver calls `usage_poll_coordinator.run_due_poll`
-        # while this runtime is "active" -- `None` whenever no coordinator is
-        # driving (every status
-        # other than "active", or "active" without a `usage_cache`).
         self._usage_poll_driver_task: asyncio.Task[None] | None = None
         self._accounts_root: Path | None = None
         self._lifecycle_lock = asyncio.Lock()
@@ -146,34 +126,15 @@ class ClaudeBalancedRuntime:
     ) -> None:
         """Prepare and atomically publish balanced routing.
 
-        Opens and validates the runtime store, restores its state, constructs the
-        router, and verifies every ready account has a valid profile
-        fingerprint while the old mode remains published, so traffic is
-        unaffected until every check passes. `persist()` — the coordinator hook that
-        persists+swaps `claude_account.routing` to "balanced" — is invoked exactly
-        once, after every check passes and strictly before this runtime is published
-        (`status` flips to "active"): it is the commit point. A failure anywhere up to
-        and including `persist()` itself tears the (partial) preparation down (closing
-        any opened store) and leaves `status` "disabled" — the old mode keeps serving,
-        exactly as if this call had never happened.
+        `startup_restore` reuses the stored epoch and valid pins. `admin_enable`
+        rotates the epoch before checking account profiles so it cannot revive
+        assignments from a failed exit cleanup. This deletes pins even if a
+        subsequent check or settings write fails.
 
-        `entry` distinguishes the two supported reasons for preparing a runtime:
-        `"startup_restore"` is the daemon lifespan restoring an already-persisted
-        `"balanced"` mode across a process restart, which reuses the runtime DB's
-        existing epoch/pins exactly as `shutdown_preserving_epoch` left them.
-        `"admin_enable"` is every OTHER re-entry (an admin PUT transitioning into
-        balanced) and durably rotates the epoch — wiping every pin — right after
-        the store opens, before anything below restores from it: `exit_mode` is
-        the only path that ever invalidates an epoch, and its own rotation can
-        itself degrade (`persistence_degraded`) and leave the runtime DB holding
-        a stale, intentionally-exited epoch and its pins; an administrative
-        re-entry must never resurrect that state, so it always mints a fresh one
-        regardless of what the store still contains.
-
-        When supplied, `usage_cache` creates a fresh
-        `ClaudeUsagePollCoordinator` for this runtime
-        against the same router/store this call just prepared -- omitted, that
-        attribute stays `None` (every non-server caller of this method).
+        `persist()` commits the routing setting after profile validation and
+        restoration, before activation. Failure through that point closes the
+        store and leaves the runtime disabled without changing the published
+        mode. Supplying `usage_cache` also enables background polling.
         """
         async with self._lifecycle_lock:
             if self.status != "disabled":
@@ -309,12 +270,10 @@ class ClaudeBalancedRuntime:
             await asyncio.sleep(coordinator.poll_interval_seconds)
 
     async def _usage_poll_driver_tick(self, coordinator: ClaudeUsagePollCoordinator) -> None:
-        """One driver iteration: re-reads the registry (read-through, exactly like
-        `server._passthrough_with_balanced_pool`, so an account added/removed
-        while balanced routing is active takes effect immediately) and calls
-        `run_due_poll` with the current ready set. Never lets an exception escape
-        -- an unexpected failure here (a bad registry read, a broken fingerprint
-        file, ...) must never crash this loop or surface into a request path.
+        """Refresh membership on each tick so registry changes need no restart.
+
+        Cancellation stops the driver; a failed probe or registry read must
+        not prevent later ticks.
         """
         try:
             records = list_accounts()
@@ -354,20 +313,11 @@ class ClaudeBalancedRuntime:
     ) -> None:
         """Exit balanced mode intentionally for fallback or disabled routing.
 
-        Unlike process shutdown (`shutdown_preserving_epoch`), this is the
-        ONLY path that rotates the epoch (invalidating every current-epoch pin) and
-        marks it inactive, so a later re-entry (`prepare_and_publish`) always starts
-        a fresh epoch.
-
-        Sequence: mark draining (blocks new balanced entrants — `begin_request` only
-        admits while "active"), drain in-flight attempts, `persist()` — the
-        coordinator hook that durably writes `claude_account.routing` to
-        `target_mode`, omitted (`None`, the default) by callers with no settings
-        layer of their own — THEN rotate the epoch durably (waits for the
-        rotation to commit), THEN `publish()` — the coordinator hook that swaps
-        the in-memory published mode, so a woken transition waiter re-reads the
-        ALREADY-published target mode — then wake every transition waiter and
-        close the store, discarding balanced-only state.
+        An active runtime drains admitted requests before persisting the
+        target mode. It then attempts to invalidate the epoch, publishes the
+        target mode, stops polling and closes the store before waking waiters.
+        Admin enablement rotates the epoch independently, so failed exit
+        cleanup cannot revive stale assignments.
 
         If startup preparation failed and status is already "disabled", there
         is no live state to drain or invalidate: persist the target mode, then

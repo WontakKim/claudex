@@ -1,10 +1,9 @@
 """Cooldown tracking and ordered fallback for registered Claude accounts.
 
-In fallback mode, every request first uses the admin-selected serving
-account. When that account is rate-limited, the gateway cools it down in
-memory and tries the next ready account in registration order, failing back
-automatically once the cooldown expires. Balanced session-affinity routing
-is owned by ``balanced.router`` and does not use this tracker for eligibility.
+With a pin, fallback mode prefers the selected account when it is ready
+and not cooling down. Other eligible accounts follow in registration order.
+Fallback without a pin uses client credentials. Balanced routing uses its
+own cooldowns, not this tracker, to determine eligibility.
 
 Cooldowns in this module are process-local; the registry stores durable facts
 only. A cooldown deadline is derived from the best signal a 429 provides.
@@ -173,10 +172,10 @@ def rate_limit_cooldown_decision(
     *,
     wall_clock: Callable[[], float] = time.time,
 ) -> CooldownDecision:
-    """Derive how long a 429'd account should sit out; never raises.
+    """Derive how long a rate-limited account should sit out.
 
     First successfully parsed signal wins: ① Retry-After header → ② ratelimit
-    reset header → ③ a reset timestamp anywhere in the error body → ④ the
+    reset header → ③ a reset timestamp within the body search depth → ④ the
     cached usage envelope (earliest reset among exhausted windows) → ⑤ the
     default. Under-cooling is safe — a premature retry just re-429s and
     re-marks — so the result is clamped rather than second-guessed.
@@ -238,7 +237,7 @@ def _epoch_delta(epoch_seconds: float | None, now: float) -> float | None:
 
 
 def _body_reset_epoch(body: bytes) -> float | None:
-    """Find the first normalizable reset timestamp anywhere in a JSON body."""
+    """Find the first normalizable reset timestamp within the bounded JSON search."""
     try:
         parsed = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):

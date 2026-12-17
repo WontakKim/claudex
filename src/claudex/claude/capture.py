@@ -355,8 +355,7 @@ class _LoginSignalReceived(Exception):
         self.signal_number = signal_number
 
 
-# SIGHUP does not exist on Windows; guard the constant so importing this
-# module (needed for the supported Windows `--from` path) never fails.
+# SIGHUP is unavailable on Windows, where the module must still import.
 _CANCEL_SIGNALS = (
     signal.SIGINT,
     signal.SIGTERM,

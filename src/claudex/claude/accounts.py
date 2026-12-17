@@ -58,8 +58,7 @@ AccountRegistryError = claude_account_model.AccountRegistryError
 DuplicateAccountError = claude_account_model.DuplicateAccountError
 AccountNotFoundError = claude_account_model.AccountNotFoundError
 
-# Retained for the login-session normalization boundary; canonical ownership is
-# in the dependency-free model module.
+# Login confirmation must normalize identities exactly as registration does.
 _normalize_email = claude_account_model._normalize_email
 _normalize_optional_text = claude_account_model._normalize_optional_text
 
@@ -111,10 +110,10 @@ def add_account(
     (durability barrier) *before* the registry is touched, so a committed
     registry row can never outlive its account directory. The registry's own
     `os.replace` — performed by the shared atomic JSON writer — is the sole
-    commit point: any failure before it returns is rolled back by removing
-    the owned staging/canonical directory; any failure strictly after it
-    returns (the writer's own post-replace directory fsync) never rolls the
-    directory back, since the account may already be visible to readers.
+    commit point. Rollback removes the owned directory only if replacement
+    conclusively failed. At an interrupted replacement boundary or after a
+    failed directory fsync following replacement, readers may already see
+    the row, so the account directory must remain in place.
     """
     (
         normalized_email,
@@ -406,11 +405,9 @@ def remove_account(account_id: str) -> None:
 
     When the account directory exists it is renamed to `<id>.tombstone`
     before the registry row is dropped. The registry's own `os.replace` is
-    the sole commit point, mirroring `add_account`: a failure before it
-    returns restores the tombstone; a failure strictly after it returns (the
-    writer's own post-replace directory fsync) never restores *or* purges
-    the tombstone, since the new registry may already be visible to
-    readers — it is left for the next mutation's crash recovery to resolve.
+    the sole commit point. Restore the tombstone only if replacement
+    conclusively failed. If replacement or durability is uncertain, the
+    next mutation's crash recovery reconciles it with the registry.
     Only once the registry replace is known-durable is the tombstone purged.
     A missing account directory is not an error: the registry is the source
     of truth.
