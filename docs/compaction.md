@@ -98,10 +98,13 @@ Responses destinations reuse
 the [Responses stream liveness](providers.md#responses-stream-liveness) behavior;
 native Claude and Messages destinations do not.
 
-The context window is the provider-prefixed `context_window_map` override or,
-without one, the backend's catalog value; when neither is known, the reroute
-never triggers. For a request that carries tools, the size estimate covers the
-prompt as translated for that backend, including active tool schemas.
+The trigger uses `context_window` from the mapped source's exact
+`<provider>:<model-id>` entry in [`model_policies`](configuration.md#model-policies),
+then the source backend's catalog value if there is no override. Regex selectors
+cannot set a window. If neither value is known, the reroute never triggers.
+For requests with tools, the size estimate includes active tool schemas in the
+translated prompt. A custom Responses destination uses its own
+[reasoning policy](custom-providers.md#target-scoped-reasoning-policies).
 
 The literals used to detect a compaction request are a versioned contract
 with Claude Code `2.1.223` — re-verified against the client binary before

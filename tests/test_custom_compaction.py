@@ -46,7 +46,7 @@ def _custom_gateway(protocol, handler, **kwargs):
         model_map={"opus": "codex:source"},
         compaction_model="summary:vendor:model",
         custom_providers={"summary": provider},
-        context_window_map={"summary:vendor:model": 1},
+        model_policies={"summary:vendor:model": {"context_window": 1}},
         **kwargs,
     )
     return _gateway(config, lambda request: pytest.fail("native Anthropic must not be called"),
@@ -492,7 +492,10 @@ def test_builtin_compaction_uses_bound_client_auth_and_transport(provider, strea
     config = GatewayConfig(
         model_map={"opus": source_provider + ":source"},
         compaction_model=provider + ":vendor:model",
-        context_window_map={source_provider + ":source": 1, provider + ":vendor:model": 1},
+        model_policies={
+            source_provider + ":source": {"context_window": 1},
+            provider + ":vendor:model": {"context_window": 1},
+        },
     )
     client, source = _gateway(config, lambda request: pytest.fail("native destination must not be called"))
     app = client.app

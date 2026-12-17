@@ -8,7 +8,7 @@ import re
 import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
-from typing import TypeAlias
+from typing import TypeAlias, TypedDict
 from urllib.parse import urlsplit
 
 DEFAULT_HOST = "127.0.0.1"
@@ -38,10 +38,8 @@ SETTINGS_KEYS: dict[str, str] = {
     "host": "CLAUDEX_HOST",
     "port": "CLAUDEX_PORT",
     "model_map": "CLAUDEX_MODEL_MAP",
-    "context_window_map": "CLAUDEX_CONTEXT_WINDOW_MAP",
+    "model_policies": "CLAUDEX_MODEL_POLICIES",
     "custom_providers": "CLAUDEX_CUSTOM_PROVIDERS",
-    "model_reasoning_effort_map": "CLAUDEX_MODEL_REASONING_EFFORT_MAP",
-    "model_reasoning_summary_map": "CLAUDEX_MODEL_REASONING_SUMMARY_MAP",
     "reasoning_effort": "CLAUDEX_REASONING_EFFORT",
     # Opt-in: which Codex service tier mapped requests use. Absence of the key
     # (or a resolved empty string) means the feature is disabled — there is no
@@ -543,32 +541,6 @@ def validate_model_map(
     return model_map
 
 
-def validate_context_window_map(
-    variable: str,
-    parsed: dict[object, object],
-    known_providers: Sequence[str],
-) -> dict[str, int]:
-    if not all(
-        isinstance(key, str)
-        and bool(key.strip())
-        and isinstance(value, int)
-        and not isinstance(value, bool)
-        and value > 0
-        for key, value in parsed.items()
-    ):
-        raise ConfigError(
-            f"{variable} must be a JSON object mapping non-empty model targets "
-            "to positive integers"
-        )
-    context_window_map = {key.strip(): value for key, value in parsed.items()}
-    for key in context_window_map:
-        try:
-            parse_route_target(key, known_providers)
-        except ConfigError as exc:
-            raise ConfigError(f"{variable}: {exc}") from exc
-    return context_window_map
-
-
 def _validate_effort_map_entries(
     label: str, effort_map: object
 ) -> dict[str, str]:
@@ -587,108 +559,88 @@ def _validate_effort_map_entries(
     return dict(effort_map)
 
 
-def _parse_openai_compatible_target(
-    variable: str,
-    key: object,
-    openai_compatible_providers: Sequence[str],
-) -> str:
-    if not isinstance(key, str) or not key.strip():
-        raise ConfigError(
-            f"{variable}: model target must be a non-empty '<provider>:<model-id>' string"
-        )
-    if key.startswith("^"):
-        # Keys starting with '^' opt into Python regex matching on the full
-        # target while keeping the provider segment literal and pattern source intact.
-        body = key[1:]
-        if ":" not in body:
-            raise ConfigError(
-                f"{variable}: model target pattern {key!r} has no provider prefix; "
-                "expected '^<provider>:<model-pattern>'"
-            )
-        prefix, _, model_pattern = body.partition(":")
-        if not model_pattern.strip():
-            raise ConfigError(
-                f"{variable}: model target pattern {key!r} names no model pattern "
-                "after the provider prefix"
-            )
-        if prefix not in openai_compatible_providers:
-            available = (
-                f"configured openai_compatible providers: {', '.join(openai_compatible_providers)}"
-                if openai_compatible_providers
-                else "no openai_compatible custom providers are configured"
-            )
-            raise ConfigError(
-                f"{variable}: provider {prefix!r} in model target pattern {key!r} "
-                f"is not a configured custom openai_compatible provider; {available}"
-            )
-        try:
-            re.compile(key)
-        except re.error as exc:
-            raise ConfigError(
-                f"{variable}: invalid regex pattern {key!r}: {exc}"
-            ) from exc
-        return key
-    if ":" not in key:
-        raise ConfigError(
-            f"{variable}: model target {key!r} has no provider prefix; "
-            "expected '<provider>:<model-id>'"
-        )
-    prefix, _, model = key.partition(":")
-    prefix = prefix.strip()
-    model = model.strip()
-    if not model:
-        raise ConfigError(
-            f"{variable}: model target {key!r} names no model after the provider prefix"
-        )
-    if prefix not in openai_compatible_providers:
-        available = (
-            f"configured openai_compatible providers: {', '.join(openai_compatible_providers)}"
-            if openai_compatible_providers
-            else "no openai_compatible custom providers are configured"
-        )
-        raise ConfigError(
-            f"{variable}: provider {prefix!r} in model target {key!r} is not a "
-            f"configured custom openai_compatible provider; {available}"
-        )
-    return f"{prefix}:{model}"
+class ReasoningPolicy(TypedDict, total=False):
+    effort_map: dict[str, str]
+    summary: bool
 
 
-def validate_model_reasoning_effort_map(
-    variable: str,
-    parsed: dict[object, object],
-    openai_compatible_providers: Sequence[str],
-) -> dict[str, dict[str, str]]:
-    result: dict[str, dict[str, str]] = {}
-    for key, effort_map in parsed.items():
-        target = _parse_openai_compatible_target(
-            variable, key, openai_compatible_providers
-        )
-        if target in result:
-            raise ConfigError(f"{variable}: duplicate model target {target!r}")
-        result[target] = _validate_effort_map_entries(
-            f"{variable} target {target!r}", effort_map
-        )
-    return result
+class ModelPolicy(TypedDict, total=False):
+    context_window: int
+    reasoning: ReasoningPolicy
 
 
-def validate_model_reasoning_summary_map(
-    variable: str,
-    parsed: dict[object, object],
-    openai_compatible_providers: Sequence[str],
-) -> dict[str, bool]:
-    result: dict[str, bool] = {}
-    for key, should_send_summary in parsed.items():
-        target = _parse_openai_compatible_target(
-            variable, key, openai_compatible_providers
+def _validate_policy_fields(
+    label: str, value: object, allowed: set[str]
+) -> dict[str, object]:
+    if not isinstance(value, dict) or not value:
+        raise ConfigError(f"{label} must be a non-empty JSON object")
+    unknown = value.keys() - allowed
+    if unknown:
+        raise ConfigError(f"{label} has unknown keys: {', '.join(sorted(map(str, unknown)))}")
+    return value
+
+
+def _validate_reasoning_policy(label: str, value: object) -> ReasoningPolicy:
+    fields = _validate_policy_fields(label, value, {"effort_map", "summary"})
+    reasoning: ReasoningPolicy = {}
+    if "effort_map" in fields:
+        reasoning["effort_map"] = _validate_effort_map_entries(
+            f"{label}.effort_map", fields["effort_map"]
         )
-        if target in result:
-            raise ConfigError(f"{variable}: duplicate model target {target!r}")
-        if type(should_send_summary) is not bool:
-            raise ConfigError(
-                f"{variable}: target {target!r} must be a JSON boolean, got {should_send_summary!r}"
+    if "summary" in fields:
+        summary = fields["summary"]
+        if type(summary) is not bool:
+            raise ConfigError(f"{label}.summary must be a JSON boolean")
+        reasoning["summary"] = summary
+    return reasoning
+
+
+def validate_model_policies(
+    label: str, parsed: dict[object, object], custom_providers: dict[str, _CustomProvider]
+) -> dict[str, ModelPolicy]:
+    known_providers = (*BUILTIN_ROUTE_PROVIDERS, *custom_providers)
+    policies: dict[str, ModelPolicy] = {}
+    for key, value in parsed.items():
+        if not isinstance(key, str):
+            raise ConfigError(f"{label}: model selector must be a string")
+        if key.startswith("^"):
+            provider, _, model_pattern = key[1:].partition(":")
+            if not model_pattern.strip():
+                raise ConfigError(f"{label}: {key!r} must be '^<provider>:<model-pattern>'")
+            try:
+                re.compile(key)
+            except (re.error, OverflowError) as exc:
+                raise ConfigError(f"{label}: invalid regex pattern {key!r}: {exc}") from exc
+            selector = key
+        else:
+            try:
+                target = parse_route_target(key, known_providers)
+            except ConfigError as exc:
+                raise ConfigError(f"{label}: {exc}") from exc
+            provider = target.provider
+            selector = f"{provider}:{target.model}"
+        if selector in policies:
+            raise ConfigError(f"{label}: duplicate model target {selector!r}")
+        policy_label = f"{label} target {selector!r}"
+        policy = _validate_policy_fields(policy_label, value, {"context_window", "reasoning"})
+        validated: ModelPolicy = {}
+        if "context_window" in policy:
+            if selector.startswith("^"):
+                raise ConfigError(f"{policy_label} context_window requires an exact target")
+            window = policy["context_window"]
+            if type(window) is not int or window <= 0:
+                raise ConfigError(f"{policy_label} context_window must be a positive integer")
+            validated["context_window"] = window
+        if "reasoning" in policy:
+            if not isinstance(custom_providers.get(provider), OpenAICompatibleProvider):
+                raise ConfigError(
+                    f"{policy_label} reasoning requires a custom openai_compatible provider"
+                )
+            validated["reasoning"] = _validate_reasoning_policy(
+                f"{policy_label} reasoning", policy["reasoning"]
             )
-        result[target] = should_send_summary
-    return result
+        policies[selector] = validated
+    return policies
 
 
 def is_loopback_host(host: str) -> bool:

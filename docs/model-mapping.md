@@ -33,7 +33,9 @@ preserved). It requires `Content-Type: application/json` (otherwise `415`);
 an unknown key, an empty body, or an invalid target returns `400`. When
 `CLAUDEX_MODEL_MAP` is set a valid request is refused with `409` — the
 environment would silently win again on restart. Custom provider definitions
-and `context_window_map` cannot be changed through this endpoint.
+and [`model_policies`](configuration.md#model-policies) cannot be changed
+through this endpoint. A new mapping uses the policies already loaded for its
+final upstream target.
 
 `GET` and a successful `PUT` return the current `model_map`, an `env_locked`
 object, the `codex_home`, `grok_home`, and `kimi_code_home` paths, and, when

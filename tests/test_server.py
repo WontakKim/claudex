@@ -3939,12 +3939,16 @@ def test_target_reasoning_policies_apply_across_messages_probe_and_compaction(
             "opus": "codex:source",
         },
         compaction_model="custom:vendor/model-a",
-        context_window_map={"custom:vendor/model-a": 1},
         reasoning_effort_override="xhigh",
-        model_reasoning_effort_map={
-            "custom:vendor/model-a": {"xhigh": "low", "medium": "low", "low": "medium"},
+        model_policies={
+            "custom:vendor/model-a": {
+                "context_window": 1,
+                "reasoning": {
+                    "effort_map": {"xhigh": "low", "low": "medium"},
+                    "summary": False,
+                },
+            },
         },
-        model_reasoning_summary_map={"custom:vendor/model-a": False},
     )
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -4052,17 +4056,11 @@ def test_ordered_reasoning_patterns_apply_across_messages_probe_compaction_and_p
     def create_http_client(**kwargs: Any) -> httpx.AsyncClient:
         return async_client_type(transport=httpx.MockTransport(handler), **kwargs)
 
-    class SmallWindowCodexClient(FakeCodexClient):
-        async def context_window(self, model: str) -> int | None:
-            return 1
-
     monkeypatch.delenv("CLAUDEX_CUSTOM_PROVIDERS", raising=False)
     monkeypatch.delenv("CLAUDEX_MODEL_MAP", raising=False)
     monkeypatch.delenv("CLAUDEX_COMPACTION_MODEL", raising=False)
-    monkeypatch.delenv("CLAUDEX_CONTEXT_WINDOW_MAP", raising=False)
+    monkeypatch.delenv("CLAUDEX_MODEL_POLICIES", raising=False)
     monkeypatch.delenv("CLAUDEX_REASONING_EFFORT", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_EFFORT_MAP", raising=False)
-    monkeypatch.delenv("CLAUDEX_MODEL_REASONING_SUMMARY_MAP", raising=False)
 
     settings_file = tmp_path / "settings.json"
     settings_file.write_text(
@@ -4091,21 +4089,21 @@ def test_ordered_reasoning_patterns_apply_across_messages_probe_compaction_and_p
                     "opus": "codex:source",
                 },
                 "compaction.model": "custom:vendor/model-a",
-                "context_window_map": {"custom:vendor/model-a": 1},
                 "reasoning_effort": "xhigh",
-                "model_reasoning_effort_map": {
+                "model_policies": {
+                    "codex:source": {"context_window": 1},
+                    "custom:vendor/model-a": {"context_window": 1},
                     "^custom:vendor/model-a|other:vendor/model-b": {
-                        "xhigh": "low",
-                        "medium": "low",
-                        "low": "medium",
+                        "reasoning": {
+                            "effort_map": {"xhigh": "low", "low": "medium"},
+                        },
                     },
-                    "^custom:vendor/.*": {},
-                    "custom:vendor/model-b": {"xhigh": "none"},
-                },
-                "model_reasoning_summary_map": {
-                    "^custom:vendor/model-a|other:vendor/model-b": False,
-                    "^custom:vendor/.*": False,
-                    "custom:vendor/model-b": True,
+                    "^custom:vendor/.*|other:vendor/model-b": {
+                        "reasoning": {"effort_map": {}, "summary": False},
+                    },
+                    "custom:vendor/model-b": {
+                        "reasoning": {"effort_map": {"xhigh": "none"}, "summary": True},
+                    },
                 },
             }
         ),
@@ -4115,7 +4113,7 @@ def test_ordered_reasoning_patterns_apply_across_messages_probe_compaction_and_p
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(server, "CodexAuthManager", AvailableCodexAuthManager)
-    monkeypatch.setattr(server, "CodexClient", SmallWindowCodexClient)
+    monkeypatch.setattr(server, "CodexClient", FakeCodexClient)
     monkeypatch.setattr(server, "KimiAuthManager", AvailableKimiAuthManager)
     monkeypatch.setattr(server, "KimiClient", FakeKimiClient)
     monkeypatch.setattr(server, "GrokAuthManager", AvailableGrokAuthManager)
