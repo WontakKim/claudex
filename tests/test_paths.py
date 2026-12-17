@@ -24,7 +24,7 @@ def test_settings_file_is_under_runtime_dir(tmp_path: Path) -> None:
     assert paths.settings_file() == tmp_path / ".claudex" / "settings.json"
 
 
-def test_daemon_record_file_keeps_the_historical_pid_filename(tmp_path: Path) -> None:
+def test_daemon_record_file_is_gateway_pid_under_runtime_dir(tmp_path: Path) -> None:
     assert paths.daemon_record_file() == tmp_path / ".claudex" / "gateway.pid"
 
 
@@ -83,10 +83,14 @@ def test_do_not_create_the_runtime_directory(tmp_path: Path) -> None:
     paths.runtime_dir()
     paths.settings_file()
     paths.daemon_record_file()
+    paths.daemon_launch_lock()
     paths.log_file()
     paths.gptpro_dir()
     paths.gptpro_chrome_profile_dir()
     paths.gptpro_session_file()
+    paths.gptpro_locators_file()
+    paths.gptpro_profile_lock()
+    paths.gptpro_output_dir()
     paths.accounts_dir("claude")
     paths.claude_account_pool_dir()
     paths.claude_account_pool_runtime_db()
@@ -107,24 +111,26 @@ def test_imports_only_stdlib() -> None:
             assert node.module.split(".")[0] in sys.stdlib_module_names
 
 
-@pytest.mark.parametrize(
-    "module_name",
-    [
-        "cli/daemon.py",
-        "cli/admin_client.py",
-        "cli/accounts.py",
-        "cli/compact.py",
-        "config/__init__.py",
-        "config/schema.py",
-        "config/settings_io.py",
-        "config/gateway.py",
-        "gptpro/login.py",
-        "gptpro/session.py",
-    ],
-)
-def test_consumers_use_shared_paths_module(module_name: str) -> None:
-    source = (_PACKAGE_DIR / module_name).read_text(encoding="utf-8")
-    assert 'Path.home() / ".claudex"' not in source
+def test_consumers_use_shared_paths_for_settings_and_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from claudex.config import GatewayConfig
+    from claudex.config.schema import SETTINGS_KEYS
+    from claudex.gptpro.session import session_status
+
+    for variable in SETTINGS_KEYS.values():
+        monkeypatch.delenv(variable, raising=False)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    monkeypatch.setattr(paths, "runtime_dir", lambda: runtime)
+    settings = runtime / "settings.json"
+    settings.write_text('{"port": 9012}', encoding="utf-8")
+
+    config = GatewayConfig.load()
+    assert config.settings_file == settings
+    assert config.port == 9012
+    assert GatewayConfig.from_env().settings_file == settings
+    assert session_status()["path"] == runtime / "gptpro" / "session.json"
 
 
 def test_cli_daemon_uses_shared_paths_module(
