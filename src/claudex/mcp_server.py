@@ -174,7 +174,7 @@ class LazyAskRuntime:
 
 
 class McpEndpoint:
-    """Start and serve the optional MCP transport only after its first request."""
+    """Start the MCP transport on the first authorized request."""
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()

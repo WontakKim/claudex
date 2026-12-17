@@ -1,14 +1,12 @@
 """Async, daemon-driven ChatGPT Pro login session for the dashboard.
 
-The daemon runs the existing `claudex-gateway gptpro login` CLI in its own
-process group, captures its merged output, and exposes a small polling state
-machine without importing Playwright into the daemon
-at module import time.
+The daemon runs `claudex-gateway gptpro login` in its own process group
+and captures merged output without importing Playwright at startup.
 
 States:
     starting → running → succeeded | failed | cancelled
 
-The CLI remains the single owner of browser login and session persistence.
+The CLI owns browser login and session persistence.
 This wrapper only manages its process lifetime and reports bounded progress
 output to callers.
 """
