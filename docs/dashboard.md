@@ -22,8 +22,11 @@ Opening `http://127.0.0.1:8787/` uses the same guarded admin API as the CLI:
   missing session window does not imply zero usage or an unlimited allowance.
   When the Codex account has reset credits, the Codex card can spend one to
   reset its usage windows immediately (`POST /admin/providers/codex/reset-credit`).
-  Spending is irreversible, so the button only opens a confirmation dialog, and
-  confirming there is the only action that sends the request.
+  Spending is irreversible. Only confirming in the dialog sends the request.
+  If the request times out or the response is lost, **refresh the Codex card
+  and check the credits and usage windows before confirming again**. The credit
+  may already be spent. A retry can spend another credit if the gateway received
+  a definitive outcome or restarted.
 - **MCP** keeps gateway-wide Claude Code connection setup above per-backend
   sections, with GPT Pro session, ask concurrency, and diagnostics controls
   in the first backend card. See [GPT Pro MCP](#gpt-pro-mcp) below.
@@ -33,11 +36,10 @@ Opening `http://127.0.0.1:8787/` uses the same guarded admin API as the CLI:
   [model connection test](#model-connection-test) for provider-prefixed targets.
   Targets are added through an in-canvas quick-add chooser.
 
-Open the chooser with the **Add node** button pinned at the board's
-bottom-right corner, by double-clicking or right-clicking empty canvas, or by
-focusing the board (click empty canvas, then Tab) and pressing Shift+A. The
-last two place the new node at the clicked lane; the button and shortcut use
-the default stacking below the existing nodes. Nodes, ports, wires, and the
+Open the chooser with **Add node** at the board's bottom-right corner or
+press Shift+A while the board itself has keyboard focus. Both stack new
+nodes below the existing ones. To choose a lane instead, double-click or
+right-click empty canvas. Nodes, ports, wires, and the
 zoom controls never open it — right-clicking them keeps the native menu — and
 the shortcut only fires while the board itself is focused, so typing in any
 field cannot trigger it.
@@ -56,10 +58,11 @@ between its bottom edge and the button's top edge, clamped inside the visible
 canvas and viewport; the footer hint's own bottom padding is a separate 8px.
 
 Committing stages the target as an unwired node; adding alone never wires,
-marks the draft dirty, saves, or contacts a provider. Wire it to a source to
-change the draft, use Discard to clear staged changes, and use Apply to send
-the complete draft to `PUT /admin/settings/mapping`. Duplicate targets are
-shown only once, and a duplicate commit keeps the chooser open. Contextually
+marks the draft dirty, saves, or contacts a provider. Use the node's × to
+remove it or wire it to a source to change the draft. Once the mapping differs
+from the live map, **Discard** restores the live map and clears staged nodes;
+**Apply** sends the complete draft to `PUT /admin/settings/mapping`. Duplicate
+targets appear only once, and a duplicate commit keeps the chooser open. Contextually
 placed nodes land at the clicked height, nudged down past any node already
 occupying that lane; every other node keeps its position.
 
@@ -115,11 +118,13 @@ model IDs and model suffixes with additional colons. It sends `POST /admin/test`
 with only `target`, never `service_tier`, regardless of the configured Codex speed
 or an unsaved General draft.
 
-Test sends one real model request; provider usage limits apply. A small prompt
+Test runs a real model probe; provider usage limits apply. A small prompt
 does not bound Codex output length; see [Codex limitations](providers.md#limitations).
 The button is disabled while a request is pending. Success shows latency and
-`response.model`; errors show the failure and allow a retry. A local-token
-rejection uses the dashboard's normal authentication prompt and retry path.
+`response.model`. For Responses providers, if the first event omits the model,
+the displayed value falls back to the requested model ID. It does not confirm
+which model served the request. Errors allow a retry. A local-token rejection
+uses the dashboard's normal authentication prompt and retry path.
 Connection success and latency do not confirm accelerated service or completed
 inference; see the [ordinary connection-check semantics](providers.md#explicit-tier-diagnostics).
 
@@ -187,9 +192,12 @@ providers. Claude retains curated models and a **Custom** model-ID field.
 Built-in and custom providers offer catalog models when available, with
 **Custom** for unlisted IDs or missing or failed catalogs. Manual non-Claude
 model IDs may include colons. Enter only the model ID—the selected provider
-supplies its prefix. **Disabled** remains available for every provider. Unknown
-or invalid saved targets remain visible for explicit correction rather than
-silently switching providers.
+supplies its prefix. **Disabled** is available for every provider. If the
+running gateway returns an unknown provider or invalid Claude model ID, the
+card shows it for correction rather than silently switching providers.
+An invalid target in the effective startup configuration prevents the gateway
+from starting. [Correct the file or environment setting](compaction.md#correcting-invalid-targets)
+before restarting; the dashboard cannot repair a startup failure.
 
 Native Claude targets use eligible client credentials, not registered-account
 credentials. Non-Claude targets use their provider's configured authentication.
@@ -201,8 +209,7 @@ whether the save was applied; reload the dashboard to read the current target
 before retrying. Provider registration itself requires configuration and
 restart; this control does not create providers. Reroute diagnostics remain
 available through the API and CLI, not this card. See
-[Compaction](compaction.md#compaction-reroute) for trigger conditions and
-[legacy configuration correction](compaction.md#correcting-invalid-legacy-targets).
+[Compaction](compaction.md#compaction-reroute) for trigger conditions.
 
 Compaction reroute and account routing each allow one pending save. Apply
 shows `…` and stays disabled until the save, including any `409` refresh,
