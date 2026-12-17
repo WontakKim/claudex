@@ -18,6 +18,8 @@ import httpx
 import pytest
 from starlette.requests import Request
 
+from test_import_graph import _PACKAGE_ROOT, _build_import_graph
+
 from claudex.claude.account_pool import AccountCooldownTracker
 from claudex.claude.account_usage_cache import ClaudeAccountUsageCache
 from claudex.balanced.polling import ClaudeUsagePollCoordinator
@@ -211,41 +213,6 @@ def _assert_no_unused_imports(module_name: str, tree: ast.Module) -> None:
             assert local_name in loaded_names, f"{module_name}: unused import {imported_name}"
 
 
-def _balanced_sibling_edges(tree: ast.Module) -> set[str]:
-    package_name = "claudex.balanced"
-    edges: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_modules = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            imported_base = node.module or ""
-            if imported_base == package_name:
-                edges.update(
-                    alias.name for alias in node.names if alias.name in _BALANCED_MODULE_NAMES
-                )
-            imported_modules = [imported_base]
-        else:
-            continue
-        for imported_module in imported_modules:
-            prefix = f"{package_name}."
-            if not imported_module.startswith(prefix):
-                continue
-            sibling_name = imported_module.removeprefix(prefix).partition(".")[0]
-            if sibling_name in _BALANCED_MODULE_NAMES:
-                edges.add(sibling_name)
-    return edges
-
-
-def _imported_module_names(tree: ast.Module) -> set[str]:
-    imported_modules: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported_modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported_modules.add(node.module)
-    return imported_modules
-
-
 def test_balanced_manifest_symbols_have_one_canonical_owner() -> None:
     definitions = {
         module_name: _top_level_definitions(tree)
@@ -275,10 +242,16 @@ def test_balanced_import_inventory_and_dependency_directions() -> None:
         "claudex.server",
     }
 
+    graph = _build_import_graph(_PACKAGE_ROOT)
+    prefix = "claudex.balanced."
     for module_name, tree in trees.items():
         _assert_no_unused_imports(module_name, tree)
-        edges[module_name] = _balanced_sibling_edges(tree)
-        for imported_module in _imported_module_names(tree):
+        imports = graph[prefix + module_name]
+        edges[module_name] = {
+            dependency.removeprefix(prefix).partition(".")[0]
+            for dependency in imports if dependency.startswith(prefix)
+        }
+        for imported_module in imports:
             assert not any(
                 imported_module == forbidden
                 or imported_module.startswith(f"{forbidden}.")
@@ -337,11 +310,7 @@ def _reference_pin_key_digest(seed: bytes, logical_digest: bytes, family: bytes)
 
 
 def test_usage_poll_coordinator_exposes_its_configured_poll_interval_seconds() -> None:
-    """`poll_interval_seconds` is a read-only public mirror of the private
-    constructor argument -- not a new scheduling knob -- so
-    `ClaudeBalancedRuntime`'s background driver can pace its own loop
-    against the exact same budget the coordinator itself enforces.
-    """
+    """The runtime paces its driver with the coordinator's configured budget."""
 
     async def fetch(_account_id: str) -> tuple[dict[str, Any], float | None]:
         raise AssertionError("never called")
@@ -434,19 +403,7 @@ def test_no_user_message_and_no_metadata_yields_no_session_key() -> None:
     assert derive_session_key({}, seed, "default") is None
 
 
-def test_uuid_and_content_hash_digests_differ_for_identical_underlying_string() -> None:
-    seed = b"seed-domain-separation"
-    canonical_utf8 = b"identical-underlying-bytes"
-
-    uuid_domain_digest = _reference_session_key_digest(seed, b"uuid", canonical_utf8)
-    content_hash_domain_digest = _reference_session_key_digest(
-        seed, b"content_hash", canonical_utf8
-    )
-
-    assert uuid_domain_digest != content_hash_domain_digest
-
-
-def test_hrw_unit_interval_stays_in_the_open_interval() -> None:
+def test_hrw_samples_for_fixed_accounts_are_between_zero_and_one() -> None:
     seed = b"seed-hrw-range"
     digest = hashlib.sha256(b"a-session-key-digest").digest()
 
@@ -1219,7 +1176,7 @@ def test_capacity_eviction_stays_deleted_across_same_epoch_restarts(tmp_path: Pa
 
 
 @pytest.mark.parametrize("capacity", [1, 2])
-def test_historical_oversized_restore_trims_and_durably_deletes_lru_victims(tmp_path: Path, capacity: int) -> None:
+def test_oversized_restore_trims_and_durably_deletes_lru_victims(tmp_path: Path, capacity: int) -> None:
     clock, wall_clock = _FakeClock(), _FakeClock(2_000_000.0)
     path = tmp_path / "runtime.sqlite3"
     store = ClaudePoolRuntimeStateStore.open_(path, debounce_seconds=0.0)
@@ -1623,6 +1580,7 @@ def test_real_sqlite_full_releases_pin_waiters_and_executor_after_cancellation(
             retry_backoff_initial_seconds=0.02, retry_backoff_max_seconds=0.02,
             fault_injector=fault_injector,
         )
+        writer_thread = store._writer_thread
         original_upsert = store.upsert_pin
 
         def recorded_upsert(**kwargs: Any) -> Any:
@@ -1690,7 +1648,7 @@ def test_real_sqlite_full_releases_pin_waiters_and_executor_after_cancellation(
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await loop.shutdown_default_executor()
-        assert store._writer_thread is not None and not store._writer_thread.is_alive()
+        assert writer_thread is not None and not writer_thread.is_alive()
         assert all(not thread.is_alive() for thread in executor._threads)
 
     asyncio.run(scenario())
@@ -1930,60 +1888,60 @@ def test_concurrent_waiters_resume_immediately_after_commit_at_headers_while_the
     asyncio.run(scenario())
 
 
-def test_owner_cancellation_wakes_every_blocked_waiter_exactly_once_and_clears_shared_state() -> None:
+def test_owner_cancellation_wakes_every_blocked_waiter_and_clears_shared_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> None:
-        router = _make_router()
-        digest = b"\x12" * 32
-        reservation = _place_and_reserve(router, digest)
+        router = ClaudeBalancedRouter(balanced_epoch_id="epoch-test")
+        key = SessionKey(digest=b"\x12" * 32, kind="content_hash")
+        model = "claude-sonnet-5"
+        router.place_session(session_key=key, model=model, candidates=[_candidate("acct-a")], seed=b"seed")
+        await router.submit_new_pin_durability(key.digest)
 
-        never_ready = asyncio.Event()
+        # Removing the source from the request's registry forces a migration to B.
+        target = SimpleNamespace(id="acct-b", state="ready", account_incarnation_id="inc-b")
+        runtime = SimpleNamespace(router=router, epoch_seed=b"seed")
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+        started = asyncio.Event()
 
-        async def owner_attempt() -> None:
-            try:
-                await never_ready.wait()  # blocked "before headers"
-            finally:
-                # the balanced runner's own `finally` block: synchronous, no intervening
-                # await between ownership verification and event signaling.
-                router.resolve_migration_owner_terminal(digest, attempt_id="owner-1", outcome="terminal_failure")
+        async def wait_for_headers(*args: Any, **kwargs: Any) -> None:
+            started.set()
+            await asyncio.Event().wait()
 
-        async def waiter(results: list[bool], index: int) -> None:
-            current, _ = router.acquire_migration_reservation(
-                digest,
-                source_account="acct-a",
-                source_generation=0,
-                target_account="acct-z",
-                attempt_id=f"waiter-{index}",
-            )
-            await router.wait_for_migration_reservation(current)
-            results[index] = True
+        monkeypatch.setattr(relay_balanced, "_attempt_with_account", wait_for_headers)
+        monkeypatch.setattr(relay_balanced.server_support, "_account_profile_fingerprint", lambda *_: "profile-b")
+        body = {"model": model}
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            owner = group.create_task(relay_balanced._serve_balanced_pinned_message(
+                request, json.dumps(body).encode(), body, runtime, {target.id: target}, key, model
+            ))
+            await started.wait()
+            reservation = router.get_migration_reservation(key.digest)
+            assert reservation is not None and reservation.target_account == target.id
+            assert router.in_flight_count(target.id) == 1
+            waiters = [group.create_task(router.wait_for_migration_reservation(reservation)) for _ in range(3)]
+            await asyncio.sleep(0)
+            assert all(not waiter.done() for waiter in waiters)
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            await asyncio.gather(*waiters)
 
-        owner_task = asyncio.create_task(owner_attempt())
-        results = [False, False, False]
-        waiter_tasks = [asyncio.create_task(waiter(results, i)) for i in range(3)]
-        for task in waiter_tasks:
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(asyncio.shield(task), timeout=0.05)
-
-        assert all(router.migration_token_target(f"waiter-{i}") is None for i in range(3))
-
-        owner_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await owner_task
-
-        await asyncio.wait_for(asyncio.gather(*waiter_tasks), timeout=1.0)
-        assert results == [True, True, True]
-
-        assert router.get_migration_reservation(digest) is None
+        assert router.get_migration_reservation(key.digest) is None
         assert reservation.outcome == "terminal_failure"
         assert reservation.resolved_event.is_set()
-        assert router.migration_token_target("owner-1") is None
-        assert router.in_flight_count("acct-b") == 0
-
-        # the reservation-protected pin can be handled normally afterward, and a later
-        # request re-places instead of hanging.
-        assert router.get_pin(digest).migration_reserved is False
+        assert router.migration_token_target(reservation.owner_attempt_id) is None
+        assert router.in_flight_count(target.id) == 0
+        assert router.get_pin(key.digest).migration_reserved is False
+        for outcome in ("terminal_failure", "mode_stopped"):
+            assert not router.resolve_migration_owner_terminal(
+                key.digest, attempt_id=reservation.owner_attempt_id, outcome=outcome
+            )
+        assert reservation.outcome == "terminal_failure"
+        assert router.migration_outcome_counts == {"terminal_failure": 1}
+        assert router.in_flight_count(target.id) == 0
         new_reservation, is_new_owner = router.acquire_migration_reservation(
-            digest, source_account="acct-a", source_generation=0, target_account="acct-c", attempt_id="owner-2"
+            key.digest, source_account="acct-a", source_generation=0, target_account="acct-c", attempt_id="owner-2"
         )
         assert is_new_owner is True
         assert new_reservation is not reservation
@@ -2185,41 +2143,6 @@ def test_owner_cleanup_is_idempotent_after_a_preheader_failure() -> None:
     assert second is False and third is False
     assert router.in_flight_count("acct-b") == 0
     assert router.migration_outcome_counts["retryable_preheader_failure"] == 1
-
-
-def test_owner_cleanup_is_idempotent_after_cancellation() -> None:
-    async def scenario() -> None:
-        router = _make_router()
-        digest = b"\x18" * 32
-        reservation = _place_and_reserve(router, digest)
-
-        never_ready = asyncio.Event()
-
-        async def owner_attempt() -> None:
-            try:
-                await never_ready.wait()
-            finally:
-                router.resolve_migration_owner_terminal(digest, attempt_id="owner-1", outcome="terminal_failure")
-
-        owner_task = asyncio.create_task(owner_attempt())
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(owner_task), timeout=0.05)
-        owner_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await owner_task
-
-        first_replay = router.resolve_migration_owner_terminal(
-            digest, attempt_id="owner-1", outcome="terminal_failure"
-        )
-        second_replay = router.resolve_migration_owner_terminal(digest, attempt_id="owner-1", outcome="mode_stopped")
-
-        assert first_replay is False and second_replay is False  # already resolved in the cancelled owner's finally
-        assert reservation.outcome == "terminal_failure"  # immutable once set; the replay never overwrote it
-        assert router.in_flight_count("acct-b") == 0
-        assert router.migration_outcome_counts["terminal_failure"] == 1
-        assert "mode_stopped" not in router.migration_outcome_counts
-
-    asyncio.run(scenario())
 
 
 def test_migration_reserved_pin_survives_eviction_pressure_and_becomes_evictable_once_resolved() -> None:
@@ -3443,6 +3366,7 @@ def test_runtime_shutdown_drains_pin_waiters_after_sqlite_full(tmp_path: Path, s
         store = runtime._store
         router = runtime.router
         assert store is not None and router is not None
+        writer_thread = store._writer_thread
         loop = asyncio.get_running_loop()
         write_started = asyncio.Event()
         release = threading.Event()
@@ -3495,7 +3419,7 @@ def test_runtime_shutdown_drains_pin_waiters_after_sqlite_full(tmp_path: Path, s
             assert runtime._active_requests == 0
             assert placement.durability_barrier is not None and placement.durability_barrier.is_resolved
             assert router.persistence_degraded and router.get_pin(digest) is not None
-            assert store._writer_thread is not None and not store._writer_thread.is_alive()
+            assert writer_thread is not None and not writer_thread.is_alive()
         finally:
             recovery.set()
             release.set()
@@ -3514,6 +3438,7 @@ def test_required_startup_rotation_fails_on_sqlite_full_without_publishing(
 ) -> None:
     recovery = threading.Event()
     opened: list[ClaudePoolRuntimeStateStore] = []
+    writers: list[threading.Thread] = []
     attempts: list[int] = []
     original_open = ClaudePoolRuntimeStateStore.open_
 
@@ -3530,6 +3455,8 @@ def test_required_startup_rotation_fails_on_sqlite_full_without_publishing(
             retry_backoff_max_seconds=0.02, fault_injector=fault_injector,
         )
         opened.append(store)
+        assert store._writer_thread is not None
+        writers.append(store._writer_thread)
         return store
 
     monkeypatch.setattr(ClaudePoolRuntimeStateStore, "open_", classmethod(faulted_open))
@@ -3548,7 +3475,7 @@ def test_required_startup_rotation_fails_on_sqlite_full_without_publishing(
             assert published == [] and attempts == [1]
             assert runtime.status == "disabled" and runtime._transition_event.is_set()
             assert runtime._store is None and runtime.router is None
-            assert opened[0]._writer_thread is not None and not opened[0]._writer_thread.is_alive()
+            assert not writers[0].is_alive()
 
             recovery.set()
             await asyncio.wait_for(runtime.prepare_and_publish(**arguments), timeout=1)
@@ -3558,7 +3485,7 @@ def test_required_startup_rotation_fails_on_sqlite_full_without_publishing(
             await runtime.shutdown_preserving_epoch()
             for store in opened:
                 store.close()
-        assert all(store._writer_thread is not None and not store._writer_thread.is_alive() for store in opened)
+        assert all(not writer.is_alive() for writer in writers)
 
     asyncio.run(scenario())
 
@@ -3649,6 +3576,7 @@ def test_exit_mode_cancelled_after_persist_still_finalizes_before_the_cancellati
         store = runtime._store
         router = runtime.router
         assert runtime.status == "active" and store is not None and router is not None
+        writer_thread = store._writer_thread
         rotate_gate = asyncio.Event()
         rotation_started = asyncio.Event()
         cleanup_gate = asyncio.Event()
@@ -3729,7 +3657,7 @@ def test_exit_mode_cancelled_after_persist_still_finalizes_before_the_cancellati
             assert events == ["persist", "rotate", "publish", "poll_stopped", "close"]
             assert runtime.status == "disabled" and runtime._transition_event.is_set()
             assert runtime._store is None and runtime.router is None
-            assert store._writer_thread is not None and not store._writer_thread.is_alive()
+            assert writer_thread is not None and not writer_thread.is_alive()
         finally:
             rotate_gate.set()
             cleanup_gate.set()

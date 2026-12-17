@@ -2,17 +2,11 @@
 corruption gates: real temporary `ClaudePoolRuntimeStateStore` SQLite
 files for persisted-state gates, memory-only stores for response-drain
 ordering, `TestClient` for scenarios that need the full HTTP dispatch stack,
-and a deterministic fake clock (`_FakeClock`, mirroring
-`test_balanced_router.py`'s own helper) wherever precise
-freshness/TTL timing matters.
+and a deterministic clock for freshness and TTL checks.
 
 Restart and corruption scenarios need only one synthetic registered account;
 response-drain migration controls use a second synthetic account. No live
 accounts are needed.
-
-`test_balanced_router.py` covers reservation-aware LRU eviction.
-`test_server.py` checks that restoring a family cooldown prevents a repeat
-429 burst after restart.
 """
 
 from __future__ import annotations
@@ -57,9 +51,7 @@ import claudex.server as server
 import claudex.server_support as server_support
 
 # ---------------------------------------------------------------------------
-# Fakes/fixtures mirroring test_server.py's `_create_test_client` exactly --
-# this file is deliberately self-contained (no cross-test-file imports, per
-# this codebase's convention).
+# Synthetic provider credentials and transport for the application lifespan
 # ---------------------------------------------------------------------------
 
 
@@ -352,11 +344,13 @@ def test_quota_read_cancellation_closes_before_propagating(
             return upstream
 
         client.app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        body = (
-            _balanced_body(str(uuid.uuid4()))
-            if routing_path == "balanced-pinned"
-            else _message_body("claude-sonnet-5")
-        )
+        body = _message_body("claude-sonnet-5")
+        if routing_path == "balanced-pinned":
+            body = _balanced_body(str(uuid.uuid4()))
+        elif routing_path == "balanced-stateless":
+            body["messages"] = []
+            seed = client.app.state.claude_balanced_runtime.epoch_seed
+            assert derive_session_key(body, seed, quota_family(body["model"])) is None
 
         async def read_request() -> None:
             with anyio.CancelScope() as request_scope:
@@ -388,7 +382,8 @@ def test_quota_read_cancellation_closes_before_propagating(
                 assert runtime._active_requests == 0
                 assert runtime.router.in_flight_count(account_id) == 0
                 assert runtime.router.account_cooldown_deadline(account_id) is None
-                assert runtime.router.family_cooldown_deadline(account_id, "sonnet") is None
+                assert runtime.router.family_cooldown_deadline(account_id, quota_family(body["model"])) is None
+                assert runtime.router.family_cooldown_deadline(account_id, "fable") is None
         finally:
             await upstream.aclose()
             if not stream.is_close_complete:
@@ -1593,14 +1588,7 @@ def test_restored_capability_evidence_is_invalidated_by_a_changed_profile_finger
 def test_persistence_degrades_under_transient_failures_but_recovers_and_durably_lands_the_pin(
     tmp_path: Path,
 ) -> None:
-    """Combines the store's own transient-failure retry/backoff with the
-    router's pin-durability flow: while the store is degraded, the
-    in-memory pin already serves the session (a request never blocks past
-    the barrier resolving); once the transient failures stop, the retry
-    succeeds on its own, `persistence_degraded` clears, and a restart-
-    simulating reopen finds the pin durably on disk -- self-healing with no
-    operator intervention.
-    """
+    """The pin stays in memory during retries and survives reopening after commit."""
     db_path = tmp_path / "runtime.sqlite3"
     fault_state = {"remaining_failures": 2}
 
@@ -1637,8 +1625,6 @@ def test_persistence_degrades_under_transient_failures_but_recovers_and_durably_
             await asyncio.sleep(0.005)
         assert saw_degraded, "expected to observe persistence_degraded=True during the transient retries"
 
-        # The in-memory pin already serves the session while the durable
-        # write is still retrying in the background.
         pin = router.get_pin(session_key.digest)
         assert pin is not None and pin.account_id == "acct-a"
 
@@ -1660,9 +1646,7 @@ def test_persistence_degrades_under_transient_failures_but_recovers_and_durably_
 
 
 # ===========================================================================
-# Disable-while-streaming drain behavior (direct `ClaudeBalancedRuntime`
-# construction against a real temporary store, mirroring
-# test_server.py::test_balanced_request_during_controlled_exit_awaits_and_serves_under_target_mode)
+# Runtime drain and durable epoch rotation with a held request slot
 # ===========================================================================
 
 

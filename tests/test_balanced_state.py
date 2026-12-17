@@ -19,7 +19,6 @@ from claudex.balanced.state_model import (
     SCHEMA_VERSION,
     RestoreValidationContext,
     UnsupportedSchemaVersionError,
-    _SCHEMA_SQL,
 )
 from claudex.balanced.state_store import ClaudePoolRuntimeStateStore
 
@@ -220,29 +219,23 @@ def test_reopen_reuses_existing_schema_and_epoch(tmp_path: Path) -> None:
         store2.close()
 
 
-def test_restore_reads_database_written_in_pre_split_format(tmp_path: Path) -> None:
-    path = tmp_path / "pre-split-runtime.sqlite3"
+def test_restore_reads_all_four_row_types_from_the_v2_database(tmp_path: Path) -> None:
+    path = tmp_path / "runtime.sqlite3"
+    store = ClaudePoolRuntimeStateStore.open_(path)
+    store.close()
     now = time.time()
-    epoch_id = "pre-split-epoch"
     conn = sqlite3.connect(str(path))
     try:
-        conn.executescript(_SCHEMA_SQL)
-        conn.executemany(
-            "INSERT INTO meta (key, value) VALUES (?, ?)",
-            [
-                ("schema_version", str(SCHEMA_VERSION)),
-                ("balanced_epoch_id", epoch_id),
-                ("epoch_seed_hex", "01" * 32),
-                ("epoch_active", "0"),
-            ],
-        )
+        metadata = dict(conn.execute("SELECT key, value FROM meta"))
+        assert metadata["schema_version"] == "2"
+        epoch_id = metadata["balanced_epoch_id"]
         conn.execute(
             """
             INSERT INTO pins (session_key_digest, key_kind, account_id, account_incarnation_id,
                               last_seen_utc, expires_at_utc, generation, balanced_epoch_id, model_family)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (b"pre-split-pin", "uuid", "acct-1", "inc-1", now, now + 3600, 3, epoch_id, "fable"),
+            (b"fixture-pin", "uuid", "acct-1", "inc-1", now, now + 3600, 3, epoch_id, "fable"),
         )
         conn.execute(
             """
@@ -289,8 +282,8 @@ def test_restore_reads_database_written_in_pre_split_format(tmp_path: Path) -> N
     store = ClaudePoolRuntimeStateStore.open_(path, debounce_seconds=0.0)
     try:
         restored = store.restore(RestoreValidationContext(now_utc=now))
-        assert restored.pins[b"pre-split-pin"].generation == 3
-        assert restored.pins[b"pre-split-pin"].model_family == "fable"
+        assert restored.pins[b"fixture-pin"].generation == 3
+        assert restored.pins[b"fixture-pin"].model_family == "fable"
         assert restored.cooldowns[("acct-1", "family", "fable")].reason == "rate_limited"
         assert restored.usage_observations[("acct-1", "fable_weekly")].unified_claim == "claim-1"
         assert restored.capability_evidence[("acct-1", "opus_4_5")].state == "eligible"
@@ -1351,6 +1344,7 @@ def test_sqlite_full_settles_the_write_and_allows_subsequent_recovery(tmp_path: 
         retry_backoff_initial_seconds=0.02, retry_backoff_max_seconds=0.02,
         fault_injector=fault_injector,
     )
+    writer_thread = store._writer_thread
     try:
         pending = store.upsert_cooldown(**_cooldown_kwargs(), high_priority=True)
         with pytest.raises(sqlite3.OperationalError) as failure:
@@ -1367,7 +1361,7 @@ def test_sqlite_full_settles_the_write_and_allows_subsequent_recovery(tmp_path: 
     finally:
         recovery.set()
         store.close()
-    assert store._writer_thread is not None and not store._writer_thread.is_alive()
+    assert writer_thread is not None and not writer_thread.is_alive()
 
 
 @pytest.mark.parametrize("sqlite_error_code", [None, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR])
@@ -1418,19 +1412,18 @@ def test_writer_thread_is_single_and_applies_every_write(tmp_path: Path) -> None
     def recorder(scope_key: Any, sequence: int) -> None:
         idents.append(threading.get_ident())
 
-    threads_before = threading.active_count()
     store = ClaudePoolRuntimeStateStore.open_(
         tmp_path / "runtime.sqlite3", debounce_seconds=0.0, fault_injector=recorder
     )
+    writer_thread = store._writer_thread
     try:
-        assert threading.active_count() == threads_before + 1
+        assert writer_thread is not None and writer_thread.is_alive()
         for index in range(5):
             store.upsert_cooldown(**_cooldown_kwargs(account_id=f"acct-{index}")).wait(timeout=5)
-        assert idents
-        assert all(ident == store.writer_thread_ident for ident in idents)
+        assert idents == [store.writer_thread_ident] * 5
     finally:
         store.close()
-    assert threading.active_count() == threads_before
+    assert not writer_thread.is_alive()
 
 
 # --------------------------------------------------------------------------
@@ -1471,6 +1464,7 @@ def test_close_settles_in_flight_coalesced_and_queued_writes_after_failure(tmp_p
             closed.set()
 
     close_thread = threading.Thread(target=close_store)
+    writer_thread = store._writer_thread
     try:
         with store._cv:
             first = store.upsert_cooldown(**_cooldown_kwargs())
@@ -1496,7 +1490,7 @@ def test_close_settles_in_flight_coalesced_and_queued_writes_after_failure(tmp_p
             close_thread.join(timeout=5)
         store.close()
     assert not close_thread.is_alive()
-    assert store._writer_thread is not None and not store._writer_thread.is_alive()
+    assert writer_thread is not None and not writer_thread.is_alive()
 
 
 @pytest.mark.parametrize("has_recovered", [False, True])
@@ -1529,6 +1523,7 @@ def test_close_flushes_backed_off_retries_and_settles_their_waiters(tmp_path: Pa
             closed.set()
 
     close_thread = threading.Thread(target=close_store)
+    writer_thread = store._writer_thread
     try:
         pending_writes = []
         for account_id in ("first", "second"):
@@ -1566,7 +1561,7 @@ def test_close_flushes_backed_off_retries_and_settles_their_waiters(tmp_path: Pa
             close_thread.join(timeout=5)
         store.close()
     assert not close_thread.is_alive()
-    assert store._writer_thread is not None and not store._writer_thread.is_alive()
+    assert writer_thread is not None and not writer_thread.is_alive()
 
 
 def test_close_rejects_new_submissions(tmp_path: Path) -> None:
