@@ -1,4 +1,4 @@
-"""Tests pinning the gptpro DOM selectors to the redesigned ChatGPT markup.
+"""Tests for the gptpro DOM selectors against supported ChatGPT markup.
 
 Role probes execute in Node with inert DOM collaborators, while CSS selectors
 are exercised against a minimal element tree shaped like the observed ChatGPT DOM:
@@ -555,8 +555,8 @@ def test_role_probes_require_unique_echo_and_exclude_preexisting_ids(
     assert result["relock"] == expected_relock
 
 
-def test_legacy_dom_markup_is_not_selected() -> None:
-    legacy = _Element(
+def test_unsupported_dom_markup_is_not_selected() -> None:
+    unsupported = _Element(
         "div",
         None,
         _Element("textarea", {"id": "prompt-textarea"}),
@@ -575,11 +575,11 @@ def test_legacy_dom_markup_is_not_selected() -> None:
         _Element("button", {"data-testid": "stop-button"}),
     )
 
-    assert _select(legacy, selectors.COMPOSER_SELECTOR) == []
-    assert _select(legacy, selectors.SEND_BUTTON_SELECTOR) == []
-    assert _select(legacy, selectors.STOP_BUTTON_SELECTOR) == []
-    assert _select(legacy, selectors.USER_MESSAGE_SELECTOR) == []
-    assert _select(legacy, selectors.ASSISTANT_MESSAGE_SELECTOR) == []
+    assert _select(unsupported, selectors.COMPOSER_SELECTOR) == []
+    assert _select(unsupported, selectors.SEND_BUTTON_SELECTOR) == []
+    assert _select(unsupported, selectors.STOP_BUTTON_SELECTOR) == []
+    assert _select(unsupported, selectors.USER_MESSAGE_SELECTOR) == []
+    assert _select(unsupported, selectors.ASSISTANT_MESSAGE_SELECTOR) == []
 
 
 @pytest.mark.parametrize(

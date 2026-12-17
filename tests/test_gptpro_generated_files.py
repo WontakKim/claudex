@@ -327,25 +327,27 @@ def test_download_uses_bearer_only_for_lookup_and_canonical_query(
 
     outcome = _poll(page)
 
-    lookups = [
-        request for request in page.requests
-        if _DOWNLOAD_PATH in request["url"]
-    ]
-    assert len(lookups) == 1
-    query = parse_qs(urlsplit(lookups[0]["url"]).query)
-    assert query == {
+    (lookup,) = _download_requests(page)
+    target = urlsplit(lookup)
+    assert (target.scheme, target.netloc, target.path) == ("https", "chatgpt.com", _DOWNLOAD_PATH)
+    assert parse_qs(target.query) == {
         "download_intent": ["true"],
         "message_id": [_MESSAGE_ID],
         "sandbox_path": ["/mnt/data/a b.md"],
     }
-    assert lookups[0]["headers"] == {"Authorization": f"Bearer {_ACCESS_TOKEN}"}
-    contents = _content_requests(page)
-    assert len(contents) == 1
-    assert "Authorization" not in contents[0].get("headers", {})
+    assert len(_content_requests(page)) == 1
+    for request in page.requests:
+        if request["url"] == f"https://chatgpt.com/backend-api/conversation/{_CONVERSATION_ID}":
+            continue  # The poller authenticates the conversation read separately.
+        authorization = [
+            value for name, value in request.get("headers", {}).items()
+            if name.lower() == "authorization"
+        ]
+        assert authorization == ([f"Bearer {_ACCESS_TOKEN}"] if request["url"] == lookup else [])
     assert [item.name for item in _descriptors(outcome)] == ["a b.md"]
 
 
-def test_answer_without_files_keeps_legacy_outcome(_isolated_home: Path) -> None:
+def test_answer_without_files_reports_complete_empty_collection(_isolated_home: Path) -> None:
     page = _FilePage([_conversation("plain answer")])
 
     outcome = _poll(page)
