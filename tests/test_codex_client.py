@@ -791,7 +791,7 @@ def test_present_codex_with_missing_shebang_interpreter_is_not_absent(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 @pytest.mark.parametrize("cancel", [False, True])
-def test_probe_reaps_child_holding_inherited_pipe_after_parent_exits(
+def test_probe_signals_process_group_and_drains_inherited_pipe(
     cancel: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class InheritedPipeProcess(_CodexVersionProcess):

@@ -110,15 +110,25 @@ def test_arguments_done_without_delta_waits_for_item_completion():
 
 
 def test_nonstream_aggregation_cannot_turn_bad_call_into_executable_empty_input():
-    translator = _translator()
-    events = translator.translate_event({"type": "response.created", "response": {"id": "r1"}})
-    events.extend(translator.translate_event(_item()))
-    events.extend(translator.translate_event(_arguments(delta='{"mode":"A"}')))
-    with pytest.raises(TranslationError):
-        events.extend(translator.translate_event(_item("done")))
-    message = assemble_claude_message(events)
-    assert message is not None
-    assert message["content"] == []
+    import asyncio
+    from claudex.relay.openai_backend import _aggregate_claude_response
+
+    async def upstream():
+        yield {"type": "response.created", "response": {"id": "r1"}}
+        yield _item()
+        yield _arguments(delta='{"mode":"A"}')
+        yield _item("done")
+        yield _terminal()
+
+    response = asyncio.run(_aggregate_claude_response(
+        {"model": "mapped"}, upstream(), tool_name_map={"lookup": "lookup_alias"},
+        function_schemas={"lookup_alias": _SCHEMA},
+    ))
+    assert response.status_code == 502
+    body = json.loads(response.body)
+    assert body["error"]["type"] == "api_error"
+    assert "declared schema" in body["error"]["message"]
+    assert "content" not in body
 
 
 @pytest.mark.parametrize("arguments", [
@@ -295,7 +305,7 @@ def test_active_name_map_guard_is_still_enforced():
         translator.translate_event(_item("done", arguments='{"mode":"B"}'))
 
 
-def test_none_schema_map_keeps_legacy_start_timing():
+def test_none_schema_map_starts_tool_use_on_item_added():
     translator = CodexToClaudeStreamTranslator({})
     assert len(_tool_blocks(translator.translate_event(_item()))) == 1
 

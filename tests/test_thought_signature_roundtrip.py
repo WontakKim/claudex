@@ -170,7 +170,7 @@ def _content_blocks(payload: dict[str, Any]) -> list[dict[str, Any]]:
     "signature",
     [
         pytest.param("  verbatim-signature+/=한글\n  ", id="opaque"),
-        pytest.param("s" * 16_385, id="above-former-limit"),
+        pytest.param("s" * 16_385, id="16-kib-plus-one-byte"),
         pytest.param("é" * 32_768, id="multibyte-64-kib"),
         pytest.param("s" * 1_048_576, id="one-mib"),
     ],

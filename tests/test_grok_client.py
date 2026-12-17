@@ -149,7 +149,8 @@ class _FakeAuthManager:
     async def get_credentials(self, force_refresh: bool = False) -> GrokCredentials:
         if force_refresh:
             self.force_refresh_calls += 1
-        return GrokCredentials(access_token="grok-token-1", email=None)
+        token = "grok-token-2" if force_refresh else "grok-token-1"
+        return GrokCredentials(access_token=token, email=None)
 
 
 class _FakeClock:
@@ -250,11 +251,11 @@ def test_stream_responses_propagates_cancellation_after_first_event() -> None:
 
 
 def test_stream_responses_retries_once_with_fresh_credentials_on_401() -> None:
-    calls = {"n": 0}
+    attempts: list[str] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        if calls["n"] == 1:
+        attempts.append(request.headers["authorization"])
+        if len(attempts) == 1:
             return httpx.Response(401, text="expired")
         return httpx.Response(200, content=_sse([{"type": "response.created", "response": {}}]))
 
@@ -267,7 +268,7 @@ def test_stream_responses_retries_once_with_fresh_credentials_on_401() -> None:
     events = asyncio.run(scenario())
 
     assert len(events) == 1
-    assert calls["n"] == 2
+    assert attempts == ["Bearer grok-token-1", "Bearer grok-token-2"]
     assert auth_manager.force_refresh_calls == 1
 
 
