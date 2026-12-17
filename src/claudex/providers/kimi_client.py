@@ -1,9 +1,8 @@
 """Relay HTTP client for the Kimi coding backend.
 
-Kimi's coding endpoint speaks the Anthropic Messages API natively, so unlike
-the Codex client this one never parses payloads: it forwards the caller's
-bytes with the gateway's Kimi Bearer token and returns the open response for
-the server to relay.
+Kimi's coding endpoint speaks the Anthropic Messages API natively. The client
+forwards Messages request bytes with the gateway's Kimi Bearer token and
+returns the open response for the server to relay.
 """
 
 from __future__ import annotations
@@ -51,8 +50,7 @@ class KimiClient:
     async def list_models(self) -> Any:
         """Return Kimi's live model catalog exactly as the backend reports it.
 
-        model_map values after the kimi: prefix are sent unprocessed, so the
-        raw catalog is the authority on valid IDs; no reshaping happens here.
+        The gateway has no model allowlist; Kimi's catalog supplies model IDs.
         Retries exactly once with force-refreshed credentials on HTTP 401.
         """
         credentials = await self._auth_manager.get_credentials()

@@ -213,8 +213,10 @@ class GrokAuthManager:
 
 
 def _select_entry(store: dict[str, Any], auth_file: Path) -> tuple[str, dict[str, Any]]:
-    """Pick the credential entry: the first-party Grok OAuth entry, then any
-    API-key entry. Legacy web-login entries are skipped like the CLI does."""
+    """Prefer first-party Grok OAuth, otherwise use the first keyed entry.
+
+    Web-login entries are ineligible even as a fallback.
+    """
     fallback: tuple[str, dict[str, Any]] | None = None
     for scope, entry in store.items():
         if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):

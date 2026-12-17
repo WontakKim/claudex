@@ -33,8 +33,7 @@ logger = logging.getLogger(__name__)
 GROK_RESPONSES_URL = "https://cli-chat-proxy.grok.com/v1/responses"
 GROK_MODELS_URL = "https://cli-chat-proxy.grok.com/v1/models"
 
-# Identity headers the Grok CLI chat-proxy expects; mirrors CLIProxyAPI's
-# applyXAIChatHeaders for the OAuth (non-official-API) path.
+# The Grok CLI chat proxy requires a client identity alongside the bearer token.
 _XAI_TOKEN_AUTH_HEADER = "X-XAI-Token-Auth"
 _XAI_TOKEN_AUTH_VALUE = "xai-grok-cli"
 # The verified bundled identity used when the local CLI is unavailable.
@@ -44,8 +43,7 @@ _GROK_VERSION_CLEANUP_TIMEOUT = 1.0
 _GROK_VERSION_CACHE_SECONDS = 60.0
 _GROK_VERSION_OUTPUT = re.compile(r"^grok (\d+\.\d+\.\d+)\b")
 
-# Fields CLIProxyAPI strips before forwarding to Grok: accepted by the Codex
-# backend but rejected (or silently harmful) on Grok's Responses surface.
+# These Codex fields are incompatible with Grok's Responses API.
 _GROK_UNSUPPORTED_FIELDS = (
     "previous_response_id",
     "prompt_cache_retention",
@@ -55,10 +53,8 @@ _GROK_UNSUPPORTED_FIELDS = (
     "stop",
 )
 
-# Models whose registry entry carries thinking levels (low/medium/high), per
-# CLIProxyAPI's catalog. Anything else gets reasoning stripped entirely —
-# sending an effort to a non-thinking model fails upstream, while a newly
-# released thinking model merely runs at its default until listed here.
+# Only models known to support low/medium/high receive reasoning settings.
+# Non-thinking models reject effort; unlisted thinking models use their default.
 _GROK_THINKING_MODELS = frozenset(
     {
         "grok-4.5",

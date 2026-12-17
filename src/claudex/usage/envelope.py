@@ -52,8 +52,10 @@ async def fetch_usage_payload(
     special_statuses: dict[int, str],
     logger: logging.Logger,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, httpx.Response | None]:
-    """Returns (data, error_result, response); exactly one of data/error_result
-    is non-None; response is None only when the request never reached the API."""
+    """Return (data, error_result, response) with exactly one of data/error_result.
+
+    A transport error leaves response unset even if the API received the request.
+    """
     try:
         response = await http_client.get(url, headers=headers, timeout=USAGE_TIMEOUT)
     except httpx.HTTPError as exc:

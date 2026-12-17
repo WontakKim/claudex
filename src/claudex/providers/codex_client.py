@@ -30,15 +30,15 @@ logger = logging.getLogger(__name__)
 
 CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
 CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
-# The UI name is "Fast", but the wire keeps the legacy pre-rename value.
+# Codex accepts the gateway's Fast selection as "priority" on the wire.
 CODEX_FAST_TIER_WIRE_VALUE = "priority"
 CODEX_SERVICE_TIER_WIRE_VALUES = {
     "fast": CODEX_FAST_TIER_WIRE_VALUE,
     "ultrafast": "ultrafast",
 }
 
-# The models endpoint requires an explicit client_version; this is the last
-# verified bundled stable identity, not a substitute for an absent CLI catalog.
+# The models endpoint requires a client_version. This is the minimum version
+# for live requests, not a reason to fetch suggestions when the CLI is absent.
 _CODEX_CLIENT_VERSION = "0.157.1"
 _CODEX_VERSION_PROBE_TIMEOUT = 2.0
 _CODEX_VERSION_CLEANUP_TIMEOUT = 1.0
@@ -52,8 +52,8 @@ _CODEX_ORIGINATOR = "codex-tui"
 
 
 def _codex_user_agent(version: str) -> str:
-    # Mirrors the header set CLIProxyAPI sends; the backend rejects unknown
-    # clients and downgrades gpt-5.6-luna for versions older than 0.144.0.
+    # The backend rejects unknown clients and downgrades gpt-5.6-luna for
+    # client versions below 0.144.0.
     return (
         f"codex-tui/{version} (Mac OS 26.5.1; arm64) "
         f"iTerm.app/3.6.11 (codex-tui; {version})"
@@ -188,7 +188,8 @@ class CodexClient:
     ) -> AsyncIterator[dict[str, Any]]:
         """POST the Responses payload and yield each SSE data event as a dict.
 
-        Retries exactly once with force-refreshed credentials on HTTP 401.
+        On HTTP 401, retry once with a forced credential refresh for OAuth
+        logins. API-key requests are not retried.
         """
         async def stream_once(credentials: CodexCredentials) -> AsyncIterator[dict[str, Any]]:
             identity = (
@@ -391,9 +392,8 @@ class CodexClient:
                     tier_ids = tuple(dict.fromkeys(valid_ids))
             context_window = coerce_context_window(model.get("context_window"))
             max_context_window = coerce_context_window(model.get("max_context_window"))
-            # The catalog's context_window is a conservative client default and
-            # max_context_window is the server's actual input ceiling, so the
-            # larger valid value is the enforceable window.
+            # The client default may be conservative. Use the larger valid
+            # catalog value for compaction estimates, not as a proven limit.
             effective_context_window = max(
                 (
                     window

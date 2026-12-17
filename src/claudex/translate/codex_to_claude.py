@@ -36,8 +36,7 @@ _FALLBACK_TOOL_ID_COUNTER = itertools.count(1)
 # inside a single thinking block with a blank line.
 _THINKING_SUMMARY_PART_SEPARATOR = "\n\n"
 
-# Preserve the legacy direct import used by existing callers outside the
-# translator while production lookups resolve the definition module.
+# Callers can import this name directly; the translator resolves it on context_overflow.
 estimate_overflow_prompt_tokens = context_overflow.estimate_overflow_prompt_tokens
 
 ClaudeEvent = tuple[str, dict[str, Any]]
@@ -309,9 +308,9 @@ class CodexToClaudeStreamTranslator:
     def _rewrite_overflow_message(self, code: Any, message: Any) -> str | None:
         """Rewrite an overflow error message, enriching it with a numeric pair.
 
-        Estimation only runs for context-overflow errors, and only when this
-        translator carries a `context_window`; non-overflow errors and
-        translators without a configured window are untouched.
+        Estimate tokens only for overflow errors with a known `context_window`.
+        Without a window, the client still needs the overflow prefix and
+        protection against invalid token counts.
         """
         text = message if isinstance(message, str) else ""
         if not context_overflow.is_context_overflow_error(code, text):
@@ -1063,8 +1062,7 @@ class CodexToClaudeStreamTranslator:
                 output_index, item
             ):
                 self._function_call_signature = signature
-            # Argument backfill keeps the original strict call_id equality so
-            # built-in routes see byte-identical behavior.
+            # Unlike signature attribution, argument backfill requires equal call IDs.
             if item.get("call_id") != self._function_call_block_call_id:
                 continue
             if not self._has_received_arguments_delta and item.get("arguments"):

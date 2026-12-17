@@ -1,36 +1,42 @@
 # Providers
 
-The built-in Codex, Kimi, and Grok providers reuse their CLI authentication:
-the Codex CLI's `~/.codex/auth.json`, the Kimi Code CLI's `~/.kimi-code`
-credential store, and the Grok CLI's `~/.grok/auth.json`, each refreshed in
-place like the CLI itself does. Custom providers are different: they use static
+The built-in Codex, Kimi, and Grok providers reuse their CLI authentication.
+By default, Codex reads `~/.codex/auth.json`, Kimi uses the `~/.kimi-code`
+credential store, and Grok reads `~/.grok/auth.json`. The gateway refreshes
+OAuth tokens in place, not API keys. Custom providers use optional static
 credentials from gateway configuration and do not participate in CLI login,
 OAuth, or refresh flows.
 
 ## Codex
 
-- For Codex targets: a logged-in [Codex CLI](https://github.com/openai/codex)
-  (`codex login`)
+Log in to the [Codex CLI](https://github.com/openai/codex) with `codex login`.
+[Start the gateway](getting-started.md#start-the-gateway) and make sure its
+[model map](model-mapping.md#model-mapping-examples) routes the Claude model
+you want to use to a `codex:` target. With an empty map, every model goes to
+Anthropic. Changing the base URL alone does not select Codex.
 
-Launch Claude Code through the gateway:
+The commands below assume the default gateway address and no local token.
+A logged-in Claude Code needs no extra token in that case. Codex uses its own
+CLI credentials. For unmapped requests, default passthrough forwards Claude
+Code's credentials, while managed passthrough uses a registered account.
+
+If `CLAUDEX_LOCAL_TOKEN` is configured, the client must instead supply
+`Authorization: Bearer <local-token>`. Default passthrough forwards that header
+to Anthropic. To keep the token local, use
+[managed passthrough](model-mapping.md#mixing-claude-and-codex-models) and
+follow the [authenticated launch instructions](getting-started.md#connect-claude-code).
+
+Launch Claude Code without a local token:
 
 ```sh
 ENABLE_TOOL_SEARCH=true ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude
 ```
 
-A logged-in Claude Code needs no token setup: it attaches its own credentials,
-which the Codex path never uses and the passthrough path forwards to Anthropic
-untouched.
-
-A shell alias covers the launch part:
+Or define a shell alias:
 
 ```sh
 alias claudex='ENABLE_TOOL_SEARCH=true ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude'
 ```
-
-To run only some Claude models on Codex and keep the rest on the real
-Anthropic API, see
-[Mixing Claude and Codex models](model-mapping.md#mixing-claude-and-codex-models).
 
 ### Behavior
 
@@ -64,11 +70,17 @@ catalog without a removal event, so live availability and permissions still
 belong to the client's executor. Tool errors remain errors in the translated
 conversation.
 
-Responses routes validate callable function schemas locally before ordinary
-Responses inference and when estimating tokens. An invalid parameter schema,
-an unsupported root `$schema` dialect, or a `$ref` that cannot be resolved
-within the schema returns HTTP 400 `invalid_request_error` on `/v1/messages`
-and `/v1/messages/count_tokens`. Catalog lookups can precede validation. A
+Responses routes validate the **prepared** schemas of callable functions before
+ordinary inference and when estimating tokens. For a function declared in the
+root `tools` list, a missing or non-object `input_schema` (including `null` or
+`false`) becomes `{"type":"object","properties":{}}`. That schema accepts
+arbitrary object keys; it does not disable the tool. Inline custom tool
+definitions instead require an object schema with `type: "object"`.
+
+An invalid prepared parameter schema, an unsupported root `$schema` dialect, or
+a `$ref` that cannot be resolved within the schema returns HTTP 400
+`invalid_request_error` on `/v1/messages` and `/v1/messages/count_tokens`.
+Catalog lookups can precede validation. A
 [compaction reroute](compaction.md#compaction-reroute) to native Messages can
 succeed without the source route running this check.
 
@@ -78,14 +90,15 @@ schemas, so fix that MCP server's tool schema or disconnect the server.
 With tool search disabled, every connected MCP tool is callable and therefore
 checked.
 
-The gateway also validates completed function arguments against the current
-schema before emitting an executable call. Text and reasoning still stream,
-while function calls wait for validation. If the arguments fail validation,
-regex checks during argument validation exceed the 2-second budget for that
-call, or the backend stream cannot be matched to one complete call, including a
-stream that ends without a terminal event, no tool call is emitted. The gateway returns an API error
-instead: an `error` event on a streaming response, or HTTP 502 on a
-non-streaming one.
+The gateway validates each completed function call against its current schema
+before emitting `tool_use`. Text and reasoning can stream while arguments are
+buffered. Invalid, incomplete, or ambiguous calls are withheld, as are calls
+whose argument regex checks exceed the 2-second validation budget.
+
+A validation failure or a stream ending without a terminal event produces an
+SSE `error` event on a streaming response, or HTTP 502 on a non-streaming one.
+**An error cannot retract a validated call already streamed to the client.**
+Before retrying, check whether the client executed any earlier calls.
 
 On the Codex route, a client `ToolSearch` call containing only `query` can omit
 `max_results` when the active client schema requires it and declares a numeric
@@ -119,10 +132,8 @@ Unsafe route labels are `redacted`.
 
 Argument values, prompts, conversation content, authentication data, raw schemas
 or payloads, and validation-library exception messages or tracebacks are
-deliberately absent from these diagnostics. Successful responses are unchanged.
-Diagnostics do not repair arguments, inject defaults, retry a call, or relax the
-schema. They describe newly observed failures only; they cannot recover an
-unrecorded field or model from a past failure.
+deliberately absent from these diagnostics. Diagnostics do not repair
+arguments, inject defaults, retry a call, or relax the schema.
 
 This bridge uses ordinary Responses functions. It does not reproduce Anthropic's
 position-specific schema rendering or guarantee the same prompt-cache behavior.
@@ -191,8 +202,8 @@ curl -X POST http://127.0.0.1:8787/admin/providers/codex/capabilities/refresh \
   -H 'Content-Type: application/json' -d '{}'
 ```
 
-The existing model-suggestion endpoint keeps its `{"models": ["model-id", ...]}`
-shape. The capability response is separate; this is an illustrative snapshot,
+The model-suggestion endpoint returns `{"models": ["model-id", ...]}`.
+The capability response is separate; this is an illustrative snapshot,
 not evidence of your account's support:
 
 ```json
@@ -294,7 +305,7 @@ stream processing; it is not a guaranteed speed measurement or billing estimate.
 - For Kimi targets: a logged-in Kimi Code CLI (`kimi login`)
 
 The gateway reuses the Kimi Code CLI login — no gateway-side login step.
-With the CLI logged in (`kimi login`, tokens at
+With the CLI logged in (`kimi login`, tokens by default at
 `~/.kimi-code/credentials/kimi-code.json`), route models to Kimi with a
 `kimi:` prefix in the map:
 
@@ -313,29 +324,30 @@ swaps the upstream model name and credentials, restores the requested model
 name in responses, and replays incompatible server-tool history as text; see
 [Server-tool history across backends](model-mapping.md#server-tool-history-across-backends).
 
-The model ID after `kimi:` bypasses the gateway untouched: it is sent to Kimi
-exactly as written and never validated against a model list, so a newly
-released model works the moment Kimi ships it — no gateway update needed. The
-authoritative list of valid IDs is Kimi's own live catalog, which the gateway
-exposes for map authoring and the Router's add-node suggestions:
+The gateway trims surrounding whitespace from the model ID after `kimi:` but
+does not check it against a model list. Kimi decides whether your account can
+use the requested model. Its live catalog supplies the Router's add-node
+suggestions and is also available for map authoring.
+
+Request the catalog from the gateway host with the Kimi CLI logged in. If
+`CLAUDEX_LOCAL_TOKEN` is configured, add `-H 'Authorization: Bearer <local-token>'`
+with your local token:
 
 ```sh
 curl http://127.0.0.1:8787/admin/providers/kimi/models
 ```
 
-The endpoint requires a logged-in Kimi Code CLI and honors the same
-`CLAUDEX_LOCAL_TOKEN` and Host guard as the other admin routes; the response
-is Kimi's catalog verbatim, unshaped by the gateway. Copy the `id` exactly —
-the catalog mixes naming styles (e.g. `kimi-for-coding` next to `k3`), which
-is precisely why the gateway refuses to normalize them.
+The response is Kimi's catalog verbatim. Copy the `id` exactly; the catalog
+mixes naming styles such as `kimi-for-coding` and `k3`.
 
 Kimi and static Anthropic-compatible custom providers share the generic native
 Messages relay, including streaming and non-streaming response ownership and
 requested-model restoration. Their transport policies remain separate. Kimi
-keeps its existing CLI-derived authentication, live model catalog, and native
-token counter. A static custom provider strips caller credentials, applies one
-configured Bearer credential, has no catalog or remote token counter, and does
-not refresh or retry authentication. See [Custom providers](custom-providers.md#anthropic-compatible-schema).
+uses CLI-derived authentication, a live model catalog, and a native token
+counter. A static custom provider removes caller `Authorization` and `X-API-Key`
+headers and sends a Bearer token only if configured. It has no catalog or
+remote token counter and does not refresh or retry authentication. See
+[Custom providers](custom-providers.md#anthropic-compatible-schema).
 
 ## Grok
 
