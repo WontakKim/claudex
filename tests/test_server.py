@@ -1284,13 +1284,6 @@ def _record_reset_keys(
 
 
 def _compaction_section(page: str) -> str:
-    """Slice out only the Compaction card's own markup, by its own markers.
-
-    `claude-haiku` must never appear as a curated compaction option, but the
-    Router tab's `CLAUDE_KEYS` array legitimately mentions bare "haiku"
-    elsewhere in the same document — so absence has to be asserted against
-    this scoped slice, never the whole page.
-    """
     start = page.index("<!-- compaction-section:start -->")
     end = page.index("<!-- compaction-section:end -->")
     return page[start:end]
@@ -1305,9 +1298,6 @@ def _compaction_apply_fn(page: str) -> str:
 
 
 def _routing_section(page: str) -> str:
-    """Slice the routing card's own markup — "balanced" legitimately appears
-    elsewhere in the document (API test prose never, but future copy might),
-    so absence is asserted against this scoped slice."""
     start = page.index("<!-- routing-section:start -->")
     end = page.index("<!-- routing-section:end -->")
     return page[start:end]
